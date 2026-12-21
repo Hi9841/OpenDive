@@ -16,6 +16,9 @@ use std::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_RCONTROL};
 use zeroize::Zeroizing;
 
+mod live;
+mod task;
+
 fn held(k: u16) -> bool {
     unsafe { GetAsyncKeyState(k as i32) < 0 }
 }
@@ -23,6 +26,8 @@ fn held(k: u16) -> bool {
 #[derive(Debug, PartialEq, Clone)]
 enum Plan {
     Wake,
+    Task(String),
+    Sequence(Vec<Plan>),
     App(String, bool),
     Arrange(String),
     Shortcut(&'static str),
@@ -78,6 +83,51 @@ impl Plan {
             .strip_prefix("can you ")
             .or_else(|| cmd.strip_prefix("could you "))
             .unwrap_or(cmd);
+        if let Some(goal) = cmd
+            .strip_prefix("take over")
+            .or_else(|| cmd.strip_prefix("takeover"))
+            .filter(|s| s.starts_with([' ', ',', ':', '.']))
+        {
+            let goal = goal.trim_start_matches([' ', ',', ':', '.']);
+            let goal = goal.strip_prefix("and ").unwrap_or(goal);
+            return if goal.is_empty() {
+                Self::Ignore
+            } else {
+                Self::Task(goal.into())
+            };
+        }
+        if !cmd.starts_with("type ") && cmd.contains(" then ") {
+            let original = text.trim().trim_end_matches(['.', '!', '?']);
+            let offset = lower.find(cmd).unwrap();
+            let mut steps = Vec::new();
+            let mut pos = 0;
+            for part in cmd.split(" then ") {
+                let end = pos + part.len();
+                let part = original[offset + pos..offset + end].trim_end_matches([',', '.']);
+                let part = if part.to_ascii_lowercase().ends_with(" and") {
+                    &part[..part.len() - 4]
+                } else {
+                    part
+                };
+                let next = Self::with_word(part, false, word);
+                if steps.len() >= 12
+                    || matches!(
+                        next,
+                        Self::Ignore
+                            | Self::Wake
+                            | Self::Unsupported
+                            | Self::Undo
+                            | Self::Sequence(_)
+                    )
+                    || matches!(steps.last(), Some(Self::Task(_) | Self::Question(_)))
+                {
+                    return Self::Unsupported;
+                }
+                steps.push(next);
+                pos = end + 6;
+            }
+            return Self::Sequence(steps);
+        }
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
         match cmd {
             "open settings" | "open windows settings" => Self::SystemKeys(&[VK_LWIN, VK_I]),
@@ -355,12 +405,10 @@ fn wake() -> &'static str {
     WAKE.get().map(String::as_str).unwrap_or("opendive")
 }
 
-fn listen_once<T: cpal::SizedSample + cpal::Sample>(
+fn start_mic<T: cpal::SizedSample + cpal::Sample>(
     mic: &cpal::Device,
     config: &cpal::StreamConfig,
-    state: &mut ParakeetTDT,
-    free: bool,
-) -> Result<Option<(VoiceWindow, Plan)>>
+) -> Result<(cpal::Stream, Samples, Arc<AtomicBool>)>
 where
     f32: cpal::FromSample<T>,
 {
@@ -395,7 +443,7 @@ where
         None,
     )?;
     stream.play()?;
-    detect(state, free, audio, failed, || Ok(stream.pause()?))
+    Ok((stream, audio, failed))
 }
 
 type Samples = Arc<Mutex<Zeroizing<Vec<f32>>>>;
@@ -405,6 +453,7 @@ fn detect(
     audio: Samples,
     failed: Arc<AtomicBool>,
     pause: impl Fn() -> Result<()>,
+    mut live: Option<(&mut live::Turn, &AppConfig, &CuaDesktop)>,
 ) -> Result<Option<(VoiceWindow, Plan)>> {
     let mut speech = Speech::default();
     let mut target = None;
@@ -449,6 +498,20 @@ fn detect(
                 0.
             });
         }
+        if let Some((turn, cfg, desktop)) = live.as_mut()
+            && let Some(window) = target
+            && speech.last > 0
+            && speech.quiet_ms() < 160
+            && speech.scanned >= turn.scanned + 6400
+            && (awake || turn.video.is_some() || speech.scanned <= 16_000 * 4)
+            && speech.scanned < 16_000 * 20
+        {
+            turn.scanned = speech.scanned;
+            let partial = transcribe(state, &speech.samples[speech.onset..])?;
+            if prefix.is_empty() {
+                turn.update(&partial, !awake, window, cfg, desktop)?;
+            }
+        }
         // Keep audio memory bounded even if a speaker never pauses.
         if speech.samples.len() >= 16_000 * 20 && !released && speech.last > 160 {
             // Leave the final voiced frame and trailing silence for endpoint detection.
@@ -464,6 +527,9 @@ fn detect(
                 target = None
             }
             let tail = speech.samples.split_off(cut.max(160));
+            if let Some((turn, _, _)) = live.as_mut() {
+                turn.scanned = 0;
+            }
             speech = Speech::default();
             speech.samples = Zeroizing::new(tail);
             draft = None;
@@ -493,6 +559,9 @@ fn detect(
             target = None;
             draft = None;
             prefix.clear();
+            if let Some((turn, _, _)) = live.as_mut() {
+                turn.scanned = 0;
+            }
             speech = Speech::default();
             crate::pill::listening();
             continue;
@@ -505,6 +574,9 @@ fn detect(
                     awake = true;
                     crate::pill::listening();
                 }
+                if let Some((turn, _, _)) = live.as_mut() {
+                    **turn = live::Turn::default();
+                }
                 speech = Speech::default();
                 target = None;
                 prefix.clear();
@@ -514,11 +586,51 @@ fn detect(
                 crate::pill::idle();
                 return Ok(Some((VoiceWindow::current()?, Plan::Ignore)));
             }
+            let plan = if let Some((turn, _, _)) = live {
+                turn.remaining(plan)?
+            } else {
+                plan
+            };
             return Ok(target.map(|w| (w, plan)));
         }
         sleep(Duration::from_millis(6));
     }
 }
+fn replay_voice(
+    state: &mut ParakeetTDT,
+    path: std::path::PathBuf,
+    silence_ms: u64,
+) -> Result<(VoiceWindow, Plan)> {
+    let bytes = Zeroizing::new(std::fs::read(path)?);
+    ensure!(
+        bytes.len() % 2 == 0 && bytes.len() <= 16000 * 2 * 20,
+        "Expected at most 20 seconds of 16 kHz mono PCM"
+    );
+    let audio: Samples = Arc::default();
+    let dest = audio.clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let ended = failed.clone();
+    std::thread::spawn(move || {
+        for chunk in bytes.chunks(320) {
+            dest.lock().unwrap().extend(
+                chunk
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
+            );
+            sleep(Duration::from_millis(10));
+        }
+        dest.lock()
+            .unwrap()
+            .extend(vec![0.; (silence_ms as usize + 250) * 16]);
+        sleep(Duration::from_secs(2));
+        ended.store(true, Ordering::Release)
+    });
+
+    detect(state, true, audio, failed, || Ok(()), None)
+        .context("Audio replay failed")?
+        .context("Replay cancelled")
+}
+
 pub async fn listen(
     mut cfg: AppConfig,
     model: String,
@@ -542,37 +654,14 @@ pub async fn listen(
     let _ = SILENCE.set(silence_ms as usize);
     let _pill = crate::pill::start()?;
     let mut desktop = CuaDesktop::new()?;
+    if let Ok(model) = std::env::var("OPENDIVE_VISION_MODEL") {
+        cfg.inference.model = model;
+    }
     let mut vision = crate::vision::Vision::new(&cfg)?;
     let mut state = load_model(&model)?;
     if let Some(path) = replay {
         println!("Replay input ready.");
-        let bytes = Zeroizing::new(std::fs::read(path)?);
-        ensure!(
-            bytes.len() % 2 == 0 && bytes.len() <= 16000 * 2 * 20,
-            "Expected at most 20 seconds of 16 kHz mono PCM"
-        );
-        let audio: Samples = Arc::default();
-        let dest = audio.clone();
-        let failed = Arc::new(AtomicBool::new(false));
-        let ended = failed.clone();
-        std::thread::spawn(move || {
-            for chunk in bytes.chunks(320) {
-                dest.lock().unwrap().extend(
-                    chunk
-                        .chunks_exact(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
-                );
-                sleep(Duration::from_millis(10));
-            }
-            dest.lock()
-                .unwrap()
-                .extend(vec![0.; (silence_ms as usize + 250) * 16]);
-            sleep(Duration::from_secs(2));
-            ended.store(true, Ordering::Release)
-        });
-        let (window, Plan::Question(text)) =
-            detect(&mut state, true, audio, failed, || Ok(()))?.context("Replay cancelled")?
-        else {
+        let (window, Plan::Question(text)) = replay_voice(&mut state, path, silence_ms)? else {
             anyhow::bail!("Expected a spoken screen question")
         };
         ensure!(window == VoiceWindow::current()?, "Window changed");
@@ -589,6 +678,15 @@ pub async fn listen(
         "Select a microphone at 16 kHz or higher"
     );
 
+    let (stream, audio, failed) = match format.sample_format() {
+        cpal::SampleFormat::F32 => start_mic::<f32>(&mic, &config)?,
+        cpal::SampleFormat::I16 => start_mic::<i16>(&mic, &config)?,
+        cpal::SampleFormat::U16 => start_mic::<u16>(&mic, &config)?,
+        _ => anyhow::bail!("Unsupported microphone format"),
+    };
+    if !free {
+        stream.pause()?;
+    }
     let mut undo: Option<(VoiceWindow, Plan, Instant)> = None;
 
     println!(
@@ -611,12 +709,24 @@ pub async fn listen(
         }
         if !free {
             crate::pill::listening();
+            audio.lock().unwrap().clear();
+            stream.play()?;
         }
-        let command = match format.sample_format() {
-            cpal::SampleFormat::F32 => listen_once::<f32>(&mic, &config, &mut state, free)?,
-            cpal::SampleFormat::I16 => listen_once::<i16>(&mic, &config, &mut state, free)?,
-            cpal::SampleFormat::U16 => listen_once::<u16>(&mic, &config, &mut state, free)?,
-            _ => anyhow::bail!("Unsupported microphone format"),
+        let mut turn = live::Turn::default();
+        let command = match detect(
+            &mut state,
+            free,
+            audio.clone(),
+            failed.clone(),
+            || Ok(stream.pause()?),
+            (execute && free).then_some((&mut turn, &cfg, &desktop)),
+        ) {
+            Ok(command) => command,
+            Err(e) if !failed.load(Ordering::Acquire) && turn.video.is_some() => {
+                crate::pill::show("Stopped", &e.to_string(), 4);
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         let Some((window, mut plan)) = command else {
             if free || held(VK_ESCAPE) {
@@ -648,8 +758,48 @@ pub async fn listen(
             eprintln!("Window changed. Skipped.");
             continue;
         }
+        if matches!(plan, Plan::Task(_) | Plan::Sequence(_)) {
+            undo = None;
+            if !execute {
+                crate::pill::show("Preview", "Task ready. No input sent.", 3);
+                continue;
+            }
+            let result = {
+                let work = task::run(
+                    &mut vision,
+                    &mut cfg,
+                    &mut desktop,
+                    window,
+                    plan,
+                    turn.video.take(),
+                );
+                tokio::select! {
+                    biased;
+                    stop=live::interrupt(&mut state,&audio,&failed), if free => stop.map(|_|None),
+                    result=work=>result
+                }
+            };
+            match result {
+                Ok(Some(answer)) => {
+                    println!("OpenDive: {answer}");
+                    crate::pill::show("OpenDive", &answer, 12);
+                }
+                Ok(None) => crate::pill::idle(),
+                Err(e) => {
+                    crate::pill::show("Task stopped", &e.to_string(), 6);
+                    eprintln!("Task stopped: {e:#}");
+                }
+            }
+            continue;
+        }
         if let Plan::Question(text) = plan {
-            if let Err(e) = ask(&mut vision, &mut cfg, &mut desktop, &text).await {
+            let question = ask(&mut vision, &mut cfg, &mut desktop, &text);
+            let result = tokio::select! {
+                biased;
+                stop=live::interrupt(&mut state,&audio,&failed), if free=>stop,
+                result=question=>result,
+            };
+            if let Err(e) = result {
                 crate::pill::show("Question failed", "See the terminal for details", 6);
                 eprintln!("Screen question failed: {e:#}")
             }
@@ -939,7 +1089,7 @@ fn chrome_after_wake() {
         sleep(Duration::from_secs(3));
         ended.store(true, Ordering::Release);
     });
-    let (window, plan) = detect(&mut state, true, audio, failed, || Ok(()))
+    let (window, plan) = detect(&mut state, true, audio, failed, || Ok(()), None)
         .unwrap()
         .unwrap();
     assert!(
@@ -956,11 +1106,130 @@ fn chrome_after_wake() {
         assert!(!hwnd.is_null() && IsWindowVisible(hwnd) != 0);
         let mut rect = std::mem::zeroed();
         assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
-        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (112, 38));
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (112, 84));
         crate::pill::idle();
         sleep(Duration::from_millis(100));
         assert_eq!(IsWindowVisible(hwnd), 0);
     }
     plan.dispatch(&desktop, window, true).unwrap();
     println!("Chrome in foreground after separate wake and nine-second pause.");
+}
+
+#[tokio::test]
+#[ignore = "Requires scripts/test-voice-task.ps1 and its foreground test window"]
+async fn autonomous_voice_fixture() {
+    let mut state = load_model(&std::env::var("PARAKEET_MODEL").unwrap()).unwrap();
+    let mut desktop = CuaDesktop::new().unwrap();
+    let _ui = crate::pill::start().unwrap();
+    let mut cfg = super::load_config(None).unwrap();
+    if let Ok(model) = std::env::var("OPENDIVE_VISION_MODEL") {
+        cfg.inference.model = model;
+    }
+    let mut vision = crate::vision::Vision::new(&cfg).unwrap();
+    let (window, plan) =
+        replay_voice(&mut state, std::env::var("VOICE_PCM").unwrap().into(), 850).unwrap();
+    let hwnd = std::env::var("VOICE_HWND")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as usize,
+        hwnd
+    );
+    assert!(matches!(plan, Plan::Task(_)), "{plan:?}");
+    let answer = task::run(&mut vision, &mut cfg, &mut desktop, window, plan, None)
+        .await
+        .unwrap()
+        .unwrap();
+    println!("Observed result: {answer}");
+    assert!(
+        answer
+            .to_uppercase()
+            .contains(&std::env::var("VOICE_EXPECTED").unwrap())
+    );
+}
+
+#[tokio::test]
+#[ignore = "Run scripts/test-voice-task.ps1 -Live with its own Windows fixture"]
+async fn live_overlap_fixture() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsZoomed};
+    let mut state = load_model(&std::env::var("PARAKEET_MODEL").unwrap()).unwrap();
+    let mut desktop = CuaDesktop::new().unwrap();
+    let mut cfg = super::load_config(None).unwrap();
+    let hwnd = std::env::var("VOICE_HWND")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert_eq!(unsafe { GetForegroundWindow() as usize }, hwnd);
+    let mut vision = crate::vision::Vision::new(&cfg).unwrap();
+    let audio: Samples = Arc::default();
+    let failed = Arc::new(AtomicBool::new(false));
+    let feed = |file: &str| {
+        let samples = audio.clone();
+        let pcm = std::fs::read(std::env::var(file).unwrap()).unwrap();
+        std::thread::spawn(move || {
+            let mut early = false;
+            let last = pcm
+                .chunks_exact(2)
+                .rposition(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs() > 500)
+                .unwrap();
+            for (i, chunk) in pcm.chunks(320).enumerate() {
+                let zoom = unsafe { IsZoomed(hwnd as _) != 0 };
+                if zoom && i * 160 + 1600 < last {
+                    early = true;
+                }
+                samples.lock().unwrap().extend(
+                    chunk
+                        .chunks_exact(2)
+                        .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.),
+                );
+                sleep(Duration::from_millis(10));
+            }
+            samples.lock().unwrap().extend([0.; 16000]);
+            early
+        })
+    };
+    let mut turn = live::Turn::default();
+    let source = feed("VOICE_PCM");
+    let (window, plan) = detect(
+        &mut state,
+        true,
+        audio.clone(),
+        failed.clone(),
+        || Ok(()),
+        Some((&mut turn, &cfg, &desktop)),
+    )
+    .unwrap()
+    .unwrap();
+    println!("Remaining steps {plan:?}");
+    assert!(
+        source.join().unwrap(),
+        "No real maximization before speech ended"
+    );
+    let (_, before) = turn.first_commit.unwrap();
+    let after = turn.video.as_ref().unwrap().frames.load(Ordering::Relaxed);
+    println!("Video frames before first live action {before}, at endpoint {after}");
+    assert!(before > 0 && after > before);
+    task::run(
+        &mut vision,
+        &mut cfg,
+        &mut desktop,
+        window,
+        plan,
+        turn.video.take(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unsafe { IsZoomed(hwnd as _) }, 0);
+    audio.lock().unwrap().clear();
+    let cancel = feed("STOP_PCM");
+    let goal = Plan::Task("click settings".into());
+    let result = tokio::select! {
+        biased;
+        stopped=live::interrupt(&mut state,&audio,&failed)=>stopped,
+        _=task::run(&mut vision,&mut cfg,&mut desktop,window,goal,None)=>panic!("Task did not yield to voice")
+    };
+    assert_eq!(result.unwrap_err().to_string(), "Cancelled by voice");
+    cancel.join().unwrap();
+    println!("Spoken stop interrupted the planner");
 }

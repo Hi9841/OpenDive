@@ -1,4 +1,4 @@
-param([ValidateRange(300,5000)][int]$SilenceMs = 850, [string]$WakeWord = $env:OPENDIVE_WAKE_WORD, [string]$ReplayPcm, [switch]$Execute, [switch]$HandsFree, [string]$Model = $env:PARAKEET_MODEL)
+param([ValidateSet("qwen2.5vl:7b","qwen3-vl:4b-instruct")][string]$VisionModel, [ValidateRange(300,5000)][int]$SilenceMs = 850, [string]$WakeWord = $env:OPENDIVE_WAKE_WORD, [string]$ReplayPcm, [switch]$Execute, [switch]$HandsFree, [string]$Model = $env:PARAKEET_MODEL)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'target\release\opendive.exe'
@@ -9,5 +9,11 @@ if ($WakeWord) { $flags += @("--wake-word", $WakeWord) }
 if ($ReplayPcm) { $flags += @("--replay-pcm", $ReplayPcm) }
 if ($Execute) { $flags += '--execute' }
 if ($HandsFree) { $flags += '--hands-free' }
-& $exe @flags
-if ($LASTEXITCODE) { throw "Voice exited with code $LASTEXITCODE" }
+$prior = $env:OPENDIVE_VISION_MODEL
+try {
+    if ($VisionModel) { $env:OPENDIVE_VISION_MODEL = $VisionModel }
+    & $exe @flags
+    if ($LASTEXITCODE) { throw "Voice exited with code $LASTEXITCODE" }
+} finally {
+    $env:OPENDIVE_VISION_MODEL = $prior
+}

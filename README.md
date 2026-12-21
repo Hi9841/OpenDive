@@ -29,7 +29,7 @@ Run one of these commands from the repository root. The launcher checks for a lo
 
 Without -Execute, OpenDive previews actions. Hold Right Ctrl to speak and release it to finish. Press Esc to exit.
 
-With **-HandsFree**, say "OpenDive, open Google Chrome" or say "OpenDive" and wait for the waveform. Take as long as you need to start speaking. The next command ends after 850 ms of silence. Use -SilenceMs 1200 for longer pauses (range 300 to 5000). Say "cancel" to dismiss the waveform. Each command needs a new wake phrase. The microphone stays active and checks speech locally while the indicator is hidden.
+With **-HandsFree**, say "OpenDive, open Google Chrome" or say "OpenDive" and wait for the listening badge. Take as long as you need to start speaking. The next command ends after 850 ms of silence. Use -SilenceMs 1200 for longer pauses (range 300 to 5000). Say "cancel" to dismiss the badge. Each command needs a new wake phrase. The microphone stays active and checks speech locally while the indicator is hidden.
 
 The default also recognizes "Skydive". A custom wake phrase replaces both names. Set OPENDIVE_WAKE_WORD to reuse your choice across launches.
 
@@ -52,9 +52,32 @@ Voice commands use the window that had focus when speech started. A focus change
 
 **Test on harmless windows first.** Speech recognition can mishear a command. The wake phrase does not identify the speaker. Named controls can have side effects. Use preview mode for sensitive apps.
 
-Local controls work without a vision model. OpenDive uses a fixed command list. It does not run spoken shell commands. Screen questions and requests such as "Summarize this screen" use the vision model. Install Ollama and run `ollama pull qwen2.5vl:7b` once for screen questions. With the default profile, voice mode starts Ollama if necessary and runs its own local Rust proxy. It does not require port 8787. Use -Model to select a local Parakeet INT8 directory with the encoder, joint decoder, vocabulary and config.
+Local controls work without a vision model. OpenDive uses a fixed command list for direct actions. It does not run spoken shell commands. Screen questions and requests such as "Summarize this screen" use the vision model. Install Ollama and run `ollama pull qwen2.5vl:7b` once for screen questions. With the default profile, voice mode starts Ollama if necessary and runs its own local Rust proxy. It does not require port 8787. Use -Model to select a local Parakeet INT8 directory with the encoder, joint decoder, vocabulary and config.
 
 Run .\scripts\test-voice-chrome.ps1 to test hands-free app control with synthesized speech. It opens or focuses Chrome after a standalone wake phrase and a nine-second pause.
+
+### Live control on Windows
+
+Use an unlocked test desktop. Install [Ollama](https://ollama.com) for screen tasks. The default model is Qwen2.5-VL 7B. To use the smaller [Qwen3-VL 4B Instruct](https://ollama.com/library/qwen3-vl:4b-instruct), run the following commands.
+
+```powershell
+ollama pull qwen3-vl:4b-instruct
+.\scripts\voice.ps1 -HandsFree -Execute -VisionModel qwen3-vl:4b-instruct
+```
+
+- Say "OpenDive, maximize this window then restore this window then scroll down." A complete scroll, maximize or restore instruction before "then" can run while you speak. OpenDive checks two partial transcripts before it acts. A correction can stop the remaining steps. It cannot reverse an action that already ran.
+- Say "OpenDive, open Google Chrome then open a new tab." App launches, clicks and typing wait for the end of your instruction. Use up to 12 direct steps. An app switch changes the target for the next step.
+- Say "OpenDive, take over and open Settings in this app and tell me which options are visible." The local model checks the screen after each action. It can request installed apps, named buttons, text entry, scrolling and navigation. Some apps do not expose accessible controls. Check the final result, especially when the app changes slowly.
+- Say "stop" during a running task, use Esc, or move the mouse while the model plans. A new wake phrase interrupts the task and starts another request. Cancellation cannot undo input already sent. Press F8 to approve one proposed input when the badge asks. OpenDive stops if approval expires.
+
+The screen worker starts for recognized live tasks. It keeps the latest masked frame in memory. The speech model processes audio locally. The vision model receives selected frames and text. It does not receive continuous audio. See [privacy limits](docs/ZDR_SPEC.md).
+
+Run these checks one at a time. Both use synthetic speech and a temporary Windows test application. Leave it in front. The first test checks a real window change before the end of speech, concurrent video capture and spoken cancellation. The second checks two changing buttons and a random word against the app state.
+
+```powershell
+.\scripts\test-voice-task.ps1 -Live
+.\scripts\test-voice-task.ps1
+```
 
 ### Measure a voice command
 

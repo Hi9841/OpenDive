@@ -338,6 +338,29 @@ fn exact_token<'a>(state: &'a Value, label: &str) -> Result<&'a str> {
 
 #[cfg(windows)]
 impl CuaDesktop {
+    /// Keep accessibility text local. Only expose the availability of clickable controls.
+    pub fn has_buttons(&self, window: VoiceWindow) -> Result<bool> {
+        ensure!(VoiceWindow::current()? == window, "Active window changed");
+        let r = self.mcp.lock().call("get_window_state", json!({
+            "pid":window.pid,"window_id":window.hwnd,"tree_format":"elements","include_screenshot":false
+        }))?;
+        let state = &r["structuredContent"];
+        ensure!(
+            state["pid"] == window.pid && state["window_id"] == window.hwnd,
+            "Unexpected accessibility target"
+        );
+        Ok(state["elements_complete"] != true
+            || state["elements"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["enabled"] == true
+                        && row["role"] == "Button"
+                        && row["actions"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|x| x == "invoke"))
+                })
+            }))
+    }
+
     pub fn voice_step(
         &self,
         window: VoiceWindow,
@@ -457,23 +480,64 @@ impl CuaDesktop {
                     .is_some_and(|(n, e)| n.eq_ignore_ascii_case(e))
         });
         let pid = running.and_then(|a| a["pid"].as_u64()).filter(|p| *p > 0);
-        ensure!(pid.is_some() || !switch_only, "App is not running");
+        // Packaged Windows apps can launch under a shared shell host with PID zero.
+        let packaged = path.is_some_and(|p| p.starts_with("shell:appsFolder"));
+        let hosted = |rpc: &mut Mcp| -> Result<Option<(u64, Option<u64>)>> {
+            let result = rpc.call("list_windows", json!({"on_screen_only":false}))?;
+            let mut found = result["structuredContent"]["windows"]
+                .as_array()
+                .context("No window list")?
+                .iter()
+                .filter(|r| {
+                    r["app_name"] == "ApplicationFrameHost.exe"
+                        && r["title"].as_str().is_some_and(|title| {
+                            title
+                                .eq_ignore_ascii_case(name.strip_prefix("windows ").unwrap_or(name))
+                        })
+                })
+                .filter_map(|r| Some((r["pid"].as_u64()?, Some(r["window_id"].as_u64()?))));
+            let first = found.next();
+            ensure!(found.next().is_none(), "Multiple matching app windows");
+            Ok(first)
+        };
+        let existing = if packaged && pid.is_none() {
+            hosted(&mut rpc)?
+        } else {
+            None
+        };
+        ensure!(
+            existing.is_some() || pid.is_some() || !switch_only,
+            "App is not running"
+        );
         ensure!(pid.is_some() || path.is_some(), "No matching installed app");
         if !execute {
             return Ok(());
         }
-        let (pid, mut hwnd) = if let Some(pid) = pid {
+        let (pid, mut hwnd) = if let Some(found) = existing {
+            found
+        } else if let Some(pid) = pid {
             (pid, None)
         } else {
             let launch = rpc.call("launch_app", json!({"launch_path":path}))?;
             let app = &launch["structuredContent"];
-            (
-                app["pid"]
-                    .as_u64()
-                    .filter(|p| *p > 0)
-                    .context("No app process returned")?,
-                app["windows"][0]["window_id"].as_u64(),
-            )
+            if packaged && app["pid"].as_u64().unwrap_or(0) == 0 {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    if let Some(found) = hosted(&mut rpc)? {
+                        break found;
+                    }
+                    ensure!(Instant::now() < deadline, "No unique packaged app window");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            } else {
+                (
+                    app["pid"]
+                        .as_u64()
+                        .filter(|p| *p > 0)
+                        .context("No app process returned")?,
+                    app["windows"][0]["window_id"].as_u64(),
+                )
+            }
         };
         let start = Instant::now();
         while hwnd.is_none() && start.elapsed() < Duration::from_secs(5) {

@@ -109,6 +109,7 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
         };
         let bold = font(-17, 600);
         let normal = font(-15, 400);
+        let caption = font(-14, 600);
         let old_font = SelectObject(dc, bold);
         SetBkMode(dc, TRANSPARENT as i32);
         let mut msg: MSG = std::mem::zeroed();
@@ -117,7 +118,7 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
         let mut width = 108f32;
         let mut strength = 0f32;
         let mut shown = false;
-        let mut height = 38f32;
+        let mut height = 84f32;
         let mut title = String::new();
         let mut body = String::new();
         let mut first = true;
@@ -149,7 +150,7 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
                     title.clear();
                     body.clear();
                     width = 108.;
-                    height = 38.;
+                    height = 84.;
                 }
                 continue;
             }
@@ -157,7 +158,7 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
             let compact = listening || busy;
             let long = body.chars().count() > 43;
             let (tw, th) = if compact {
-                (112., 38.)
+                (112., 84.)
             } else if long {
                 (482., 126.)
             } else {
@@ -171,11 +172,13 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
             let input = f32::from_bits(LEVEL.load(std::sync::atomic::Ordering::Relaxed));
             strength += (input - strength) * if input > strength { 0.6 } else { 0.14 };
             pixels.fill(0);
-            let r = (h / 2 - 2).min(22);
-            for y in 0..h {
+            let offset = if compact { h - 32 } else { 0 };
+            let box_h = h - offset;
+            let r = (box_h / 2 - 2).min(22);
+            for y in 0..box_h {
                 for x in 0..w {
                     let dx = (r + 2 - x).max(x - (w - r - 3)).max(0);
-                    let dy = (r + 2 - y).max(y - (h - r - 3)).max(0);
+                    let dy = (r + 2 - y).max(y - (box_h - r - 3)).max(0);
                     let dist = ((dx * dx + dy * dy) as f32).sqrt() - r as f32;
                     if dist >= 0.5 {
                         continue;
@@ -184,26 +187,77 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
                     let rim = (dist + 1.4).clamp(0., 1.) * 69.;
                     let base = 16. + 10. * (1. - y as f32 / h as f32) + rim;
                     let color = |v: f32| ((base + v) * a) as u32;
-                    pixels[(500 * y + x) as usize] =
+                    pixels[(500 * (y + offset) + x) as usize] =
                         ((a * 255.) as u32) << 24 | color(0.) << 16 | color(1.) << 8 | color(6.);
                 }
             }
             if compact {
-                for i in 0..13 {
-                    let phase = i as f32 * 0.76;
-                    let height = if busy {
-                        2. + 5. * (0.5 + 0.5 * (t * 6. - phase).sin())
-                    } else {
-                        1.5 + 1.2 * (1. + (t * 3. - phase).sin())
-                            + strength * 8. * (0.64 + 0.36 * (phase + t * 12.).sin())
-                    };
-                    let x = w / 2 + (i - 6) * 6;
-                    let color = if busy { 0xffa0baff } else { 0xfff4f6ff };
-                    for y in -12i32..=12 {
-                        if y.abs() as f32 <= height {
-                            let p = ((h / 2 + y) * 500 + x) as usize;
-                            pixels[p - 1..=p + 1].fill(color);
-                        }
+                // A rippling lens with an inset dive mark. All colors are premultiplied.
+                let cy = 26.0 + 1.2 * (t * 2.7).sin();
+                let radius = 19.0 + strength * 2.0;
+                for y in 0..offset {
+                    for x in w / 2 - 28..w / 2 + 28 {
+                        let dx = (x - w / 2) as f32;
+                        let dy = y as f32 - cy;
+                        let theta = dy.atan2(dx);
+                        let d = dx.hypot(dy)
+                            - radius
+                            - 1.45 * (3. * theta + t * 2.).cos()
+                            - 0.7 * (5. * theta - t * 2.8).sin();
+                        let glass = (0.6 - d).clamp(0., 1.);
+                        let a = glass + (1. - glass) * 0.25 * (1. - d / 6.).clamp(0., 1.);
+                        let rim = (d + 2.).clamp(0., 1.);
+                        let shine =
+                            (1. - (dx + 6.).hypot(dy + 10.) / 18.).max(0.) * 0.55 + rim * 0.45;
+                        let mix = ((dy + dx * 0.5 + 19.) / 38.).clamp(0., 1.);
+                        let base = if busy {
+                            [115. + 35. * mix, 175. - 66. * mix, 255.]
+                        } else {
+                            [38. + 5. * mix, 223. - 88. * mix, 185. + 65. * mix]
+                        };
+                        let dist = (dy + 1. - (8.5 - dx.abs().min(8.5)) * 0.64)
+                            .hypot((dx.abs() - 8.5).max(0.));
+                        let mark = (2.7 - dist).clamp(0., 1.);
+                        let channel = |i: usize| {
+                            let c = base[i] + (255. - base[i]) * shine;
+                            ((c * (1. - mark) + [7., 35., 56.][i] * mark) * glass) as u32
+                        };
+                        pixels[(500 * y + x) as usize] = ((a * 255.) as u32) << 24
+                            | channel(0) << 16
+                            | channel(1) << 8
+                            | channel(2);
+                    }
+                }
+                let label = wide(if busy { "Working" } else { "Listening" });
+                let mut rect = RECT {
+                    left: w / 2 - 41,
+                    right: w / 2 + 20,
+                    top: offset + 4,
+                    bottom: h - 4,
+                };
+                SelectObject(dc, caption);
+                SetTextColor(dc, 0xfffaf7);
+                DrawTextW(
+                    dc,
+                    label.as_ptr(),
+                    label.len() as i32,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                GdiFlush();
+                for y in offset + 6..h - 6 {
+                    for x in w / 2 - 41..w / 2 + 20 {
+                        pixels[(y * 500 + x) as usize] |= 0xff000000;
+                    }
+                }
+                for i in 0..5 {
+                    let phase = i as f32 * 1.1;
+                    let wave = 0.5 + 0.5 * (t * if busy { 6. } else { 4. } - phase).sin();
+                    let height = (1. + wave * if busy { 4. } else { 1.5 + strength * 5. }) as i32;
+                    let x = w / 2 + 25 + i * 4;
+                    for y in -height..=height {
+                        let p = ((h - 16 + y) * 500 + x) as usize;
+                        pixels[p..p + 2].fill(if busy { 0xffacbdff } else { 0xff74efd0 });
                     }
                 }
             } else if w > 190 {
@@ -225,7 +279,7 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
                         flags | DT_NOPREFIX | DT_END_ELLIPSIS,
                     );
                 };
-                draw(&title, 13, 34, bold, 0xffcc9a, DT_SINGLELINE);
+                draw(&title, 13, 34, bold, 0xeffa96, DT_SINGLELINE);
                 draw(&body, 37, h - 9, normal, 0xfff8f4, DT_WORDBREAK);
                 GdiFlush();
                 for y in 11..h - 8 {
@@ -236,7 +290,7 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
             }
             let pos = POINT {
                 x: (area.left + area.right - w) / 2,
-                y: area.bottom - h - 24,
+                y: area.top + 16,
             };
             let size = SIZE { cx: w, cy: h };
             let blend = BLENDFUNCTION {
@@ -263,6 +317,7 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
         }
         SelectObject(dc, old_font);
         SelectObject(dc, old);
+        DeleteObject(caption);
         DeleteObject(normal);
         DeleteObject(bold);
         DeleteObject(bitmap);
