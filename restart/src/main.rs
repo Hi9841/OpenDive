@@ -21,6 +21,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Mode {
     Probe,
+    Check,
     Login {
         #[arg(long)]
         device_code: bool,
@@ -57,16 +58,30 @@ fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
         Mode::Login { device_code } => {
-            if device_code {
-                acp::Acp::device_login()?;
-            } else {
-                acp::Acp::connect(true)?.0.login()?;
-            }
+            acp::Acp::login(device_code)?;
             let (_, settings) = acp::Acp::connect(false)?;
             println!(
                 "Available models: {}",
                 acp::choices(&settings, "model").join(", ")
             );
+        }
+        Mode::Check => {
+            let (mut client, settings) = acp::Acp::connect(false)?;
+            client.configure(&settings, &args.model, &args.reasoning)?;
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+                &[255, 0, 0].repeat(128 * 128),
+                128,
+                128,
+                image::ExtendedColorType::Rgb8,
+            )?;
+            let mut reply = String::new();
+            client.prompt("What is the color of this square? Reply with a single lowercase English word. No tools.".into(),STANDARD.encode(jpeg),|line|{reply.push_str(line);Ok(())})?;
+            ensure!(
+                reply.trim().eq_ignore_ascii_case("red"),
+                "Unexpected reply to image check"
+            );
+            println!("Verified image response");
         }
         Mode::Probe => {
             acp::Acp::connect(true)?;

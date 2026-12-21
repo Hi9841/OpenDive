@@ -4,18 +4,21 @@ This Rust workspace ports a subset of [Freefall's line commands](https://github.
 
 ## Start
 
-Use Windows x64 with Rust, Forge and the Visual Studio C++ build tools. Run these commands from this directory.
+Use Windows x64 with the Codex CLI on PATH, Rust, Forge and the Visual Studio C++ build tools. Run these commands from this directory.
 
 ```powershell
 .\setup.ps1
 .\target\release\opendive.exe probe
 .\login.ps1
 .\target\release\opendive.exe models
+.\target\release\opendive.exe check
 ```
 
-The [Codex ACP adapter](https://github.com/zed-industries/codex-acp) opens ChatGPT sign-in in your browser. It uses a separate profile in `%LOCALAPPDATA%\OpenDive\codex`. The adapter receives no OpenAI or Codex API key from your shell. Model availability depends on the signed-in account and adapter.
+The [Codex ACP adapter](https://github.com/baldaworks/codex-acp) opens ChatGPT sign-in in your browser. It uses a separate profile in `%LOCALAPPDATA%\OpenDive\codex`. The adapter receives no OpenAI or Codex API key from your shell. Model availability depends on the signed-in account and adapter.
 
-Browser sign-in expires after 15 minutes. If the browser does not open, run `.\login.ps1 -DeviceCode` from this directory in your own terminal with the Codex CLI installed. Follow the displayed instructions and keep the code private. Both sign-in paths check access by opening an ACP session and listing available models.
+If the browser does not open, run `.\login.ps1 -DeviceCode` from this directory in your own terminal with the Codex CLI installed. Follow the displayed instructions and keep the code private. Both sign-in paths check access by opening an ACP session and listing available models.
+
+The check command sends a generated red square to the selected model. It uses your subscription and does not capture the desktop.
 
 Test [Trit](https://github.com/Hi9841/trit) with [Parakeet Redux](https://huggingface.co/moondream/parakeet-redux) locally. Say "OpenDive, open Google Chrome" and pause. Use `--cpu` to disable GPU selection.
 

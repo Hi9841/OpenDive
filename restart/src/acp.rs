@@ -43,28 +43,17 @@ fn effort(options: &[String], requested: &str) -> Result<String> {
     bail!("Effort {requested} unavailable. Choose from {options:?}")
 }
 impl Acp {
-    pub fn device_login() -> Result<()> {
+    pub fn login(device_code: bool) -> Result<()> {
         let mut cmd = Command::new("codex.cmd");
         Self::isolate(&mut cmd)?;
-        let status = cmd
-            .args([
-                "-c",
-                "forced_login_method=chatgpt",
-                "login",
-                "--device-auth",
-            ])
-            .status()
-            .context("Install the Codex CLI for device sign-in")?;
+        cmd.args(["-c", "forced_login_method=chatgpt", "login"]);
+        if device_code {
+            cmd.arg("--device-auth");
+        }
         ensure!(
-            status.success(),
-            "Device sign-in failed. Try browser login with .\\login.ps1"
+            cmd.status().context("Install Codex CLI")?.success(),
+            "Sign-in failed. Try .\\login.ps1 -DeviceCode"
         );
-        Ok(())
-    }
-    pub fn login(&mut self) -> Result<()> {
-        eprintln!("Complete ChatGPT sign-in in your browser. Esc cancels.");
-        self.call("authenticate", json!({"methodId":"chatgpt"}), |_| Ok(()))?;
-        println!("Signed in with ChatGPT");
         Ok(())
     }
     fn isolate(cmd: &mut Command) -> Result<std::path::PathBuf> {
@@ -90,28 +79,39 @@ impl Acp {
                 .unwrap()
                 .parent()
                 .unwrap()
-                .join("adapter/package/bin/codex-acp.exe"),
+                .join("bridge/package/bin/codex-acp.exe"),
         );
         let cwd = Self::isolate(&mut cmd)?;
+        if let Some(dir) = std::env::var_os("APPDATA") {
+            let bin=std::path::PathBuf::from(dir).join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin");
+            if bin.join("codex.exe").is_file() {
+                cmd.env(
+                    "PATH",
+                    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+                        &std::env::var_os("PATH").unwrap_or_default(),
+                    )))?,
+                );
+            }
+        }
+        cmd.args([
+            "--sandbox=read-only",
+            "--message-streaming",
+            "--mcp-approval-policy=deny",
+            "--reasoning-streaming=false",
+        ]);
+        for option in [
+            "forced_login_method=chatgpt",
+            "approval_policy=never",
+            "web_search=disabled",
+            "features.shell_tool=false",
+            "features.apps=false",
+            "features.multi_agent=false",
+            "shell_environment_policy.inherit=none",
+        ] {
+            cmd.arg("--codex-args=-c")
+                .arg(format!("--codex-args={option}"));
+        }
         let mut process = cmd
-            .args([
-                "-c",
-                "forced_login_method=chatgpt",
-                "-c",
-                "sandbox_mode=read-only",
-                "-c",
-                "approval_policy=never",
-                "-c",
-                "web_search=disabled",
-                "-c",
-                "features.shell_tool=false",
-                "-c",
-                "features.apps=false",
-                "-c",
-                "features.multi_agent=false",
-                "-c",
-                "shell_environment_policy.inherit=none",
-            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -137,7 +137,7 @@ impl Acp {
                 && info["agentCapabilities"]["promptCapabilities"]["image"] == true
                 && info["authMethods"]
                     .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v["id"] == "chatgpt")),
+                    .is_some_and(|a| a.iter().any(|v| v["id"] == "codex-login")),
             "Missing ACP image or ChatGPT support"
         );
         println!(
@@ -224,16 +224,7 @@ impl Acp {
         let start = Instant::now();
         loop {
             crate::check_stop()?;
-            ensure!(
-                start.elapsed()
-                    < Duration::from_secs(if method == "authenticate" { 900 } else { 90 }),
-                "{}",
-                if method == "authenticate" {
-                    "Browser sign-in expired. Run .\\login.ps1 -DeviceCode in your own terminal."
-                } else {
-                    "ACP timeout"
-                }
-            );
+            ensure!(start.elapsed() < Duration::from_secs(90), "ACP timeout");
             let line = match self.replies.recv_timeout(Duration::from_millis(40)) {
                 Ok(s) => s,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -256,7 +247,15 @@ impl Acp {
                     bail!("ChatGPT login required. Run .\\login.ps1")
                 }
                 if let Some(error) = msg.get("error") {
-                    bail!("{method}: {}", error["message"])
+                    bail!(
+                        "{method}: {} {}",
+                        error["message"],
+                        error["data"]
+                            .to_string()
+                            .chars()
+                            .take(260)
+                            .collect::<String>()
+                    )
                 }
                 return Ok(msg["result"].take());
             }

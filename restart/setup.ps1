@@ -11,7 +11,7 @@ function Install-Asset($path,$url,$hash,$local) {
     Move-Item -LiteralPath "$path.partial" -Destination $path -Force
 }
 $dir="$env:LOCALAPPDATA\OpenDive\parakeet-redux"
-New-Item -ItemType Directory -Force $dir,"$PSScriptRoot\target\adapter" |Out-Null
+New-Item -ItemType Directory -Force $dir,"$PSScriptRoot\target\bridge" |Out-Null
 $files=@{
 'config.json'='503C653B2E3BB788ADBCB04F5ABDEE532D958686564081BAEED133FF10143F6E'
 'model.safetensors'='78EC25733EE0D0C1586D1346FC86DB9D0C2E436E3A8AB1D32A82D1BB8F848D21'
@@ -21,11 +21,11 @@ $files=@{
 foreach ($file in $files.Keys) {
     Install-Asset "$dir\$file" "https://huggingface.co/moondream/parakeet-redux/resolve/2bf128600aac4b16946f7ed8372e56117fe5e23b/$file" $files[$file] "$HOME\trit\models\parakeet-redux\$file"
 }
-$archive="$PSScriptRoot\target\adapter.tgz"
-Install-Asset $archive 'https://registry.npmjs.org/@zed-industries/codex-acp-win32-x64/-/codex-acp-win32-x64-0.16.0.tgz' '45D74B3C19EC6CC24373ED17219E087184C613F20F6A13B99AE31325EFD254FD'
-$binary="$PSScriptRoot\target\adapter\package\bin\codex-acp.exe"
-if (!(Test-Path $binary) -or (Get-FileHash $binary).Hash -ne '9074F7C8B278BBDF771215BC3C2816686FEB3AA155AD165F62BB8010C314DA33') {
-    tar.exe -xzf $archive -C "$PSScriptRoot\target\adapter"
+$archive="$PSScriptRoot\target\bridge.tgz"
+Install-Asset $archive 'https://registry.npmjs.org/@baldaworks/codex-acp-win32-x64/-/codex-acp-win32-x64-1.13.0.tgz' 'C81A9F8B9170476A579F90D0F0975A8C57DBA4EB229D995D66B924F8A56CF6BC'
+$binary="$PSScriptRoot\target\bridge\package\bin\codex-acp.exe"
+if (!(Test-Path $binary) -or (Get-FileHash $binary).Hash -ne 'FB39EBCC15863B7C12ACEB4ED9CD449B9DBA5AB4A552EF2303C1262182D1F677') {
+    tar.exe -xzf $archive -C "$PSScriptRoot\target\bridge"
     if ($LASTEXITCODE) {throw 'Adapter extraction failed'}
 }
 Push-Location $PSScriptRoot
