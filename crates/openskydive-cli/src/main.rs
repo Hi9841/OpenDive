@@ -71,7 +71,10 @@ enum Commands {
     Voice {
         #[arg(long, env="WHISPER_MODEL")]
         whisper_model: String,
-        /// Allow exact scroll and browser navigation commands
+        /// Listen for commands prefixed with "Skydive" until Esc
+        #[arg(long)]
+        hands_free: bool,
+        /// Enable navigation and named controls
         #[arg(long)]
         execute: bool,
     },
@@ -185,7 +188,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         #[cfg(windows)]
-        Commands::Voice {whisper_model,execute} => voice::listen(cfg,whisper_model,execute).await,
+        Commands::Voice {whisper_model,execute,hands_free} => voice::listen(cfg,whisper_model,execute,hands_free).await,
         Commands::Run {
             task,
             mode,

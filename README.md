@@ -18,22 +18,40 @@ The setup script checks the release archive against its SHA-256 digest. It insta
 
 ## Use your voice
 
-Download [ggml-base.en.bin from whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.en.bin). Set the path to the file.
+Run one of these commands from the repository root. The launcher uses a cached copy of [Whisper Tiny](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny.bin) or downloads 78 MB and checks its SHA-256 digest.
 
 ```powershell
-$env:WHISPER_MODEL = "$HOME\Downloads\ggml-base.en.bin"
-.\target\release\openskydive.exe voice
+.\scripts\voice.ps1
+.\scripts\voice.ps1 -Execute
+.\scripts\voice.ps1 -HandsFree -Execute
 ```
 
-Hold Right Ctrl, speak in English and release the key. Press Esc to cancel or exit. The microphone accepts up to 15 seconds per command. The app discards longer commands.
+Start in preview mode. Hold Right Ctrl, speak in English and release the key. Press Esc to exit. With **-HandsFree**, the microphone stays active between commands. Start each command with "Skydive", then pause. The app discards commands that exceed 15 seconds.
 
-| Say | Result |
+| Say | With -Execute |
 | --- | --- |
-| "Scroll down" or "Scroll up" | Preview four wheel ticks |
-| "Go back" or "Go forward" | Preview Alt+Left or Alt+Right |
-| "What does this screen show?" | Ask the configured vision model for a text reply |
+| "Scroll down" or "Scroll up" | Send four wheel ticks to the active window |
+| "Go back" or "Go forward" | Send Alt+Left or Alt+Right |
+| "Click Settings" | Find one enabled control with that exact name and invoke it |
+| "Undo that" | Send the opposite scroll or navigation command in the same window within 30 seconds |
+| "What does this screen show?" | Ask the configured vision model for a text reply in Guide mode |
 
-Use **voice --execute** to send the four navigation commands to the desktop. The active app determines what the shortcuts do. Other phrases go to the vision model in Guide mode. Start the model first for screen questions.
+Voice commands use the window that had focus when speech started. A focus change cancels the action. Clicks require a unique accessible control. Undo cannot restore arbitrary app state or reverse clicks. An opposite scroll can overshoot at a page boundary.
+
+**Test on harmless windows first.** Speech recognition can mishear a command. The wake phrase does not identify the speaker. Named controls can have side effects. Use preview mode for sensitive apps.
+
+Navigation, undo and named clicks need no vision model. Other phrases can start a screen question. For those, start the model below. Use -Model to select another whisper.cpp model file.
+
+### Measure a voice command
+
+Run this test on an unlocked Windows desktop. Keep the test window in front. It has a Settings button that changes the window title on each click.
+
+```powershell
+.\scripts\benchmark-voice.ps1 -Model .\target\ggml-tiny.bin
+.\scripts\benchmark-voice.ps1 -Model .\target\ggml-tiny.bin -HandsFree
+```
+
+If the launcher used the Hugging Face cache, pass that model path instead. The test uses a synthetic speech clip. It measures transcription, command selection, accessibility lookup, click dispatch and the title check. It excludes model startup, microphone capture and pause detection. The first run warms the model. The next five runs measure repeated commands.
 
 ## Start the local vision model
 

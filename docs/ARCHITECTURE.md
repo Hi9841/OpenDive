@@ -6,6 +6,8 @@ The client decodes each image, adds an optional pointer marker and applies windo
 
 The client parses compact actions and checks safety rules. Guide mode shows hints. Execute mode sends input through Cua Driver. The Rust client still uses Windows APIs for window masks, the overlay, hotkeys and interruption checks.
 
-The separate voice command uses CPAL for audio and whisper.cpp for local transcription. Recognition starts after key release. Four exact navigation phrases bypass vision inference. Other phrases start a single Guide turn. Voice mode has no multi-turn memory, speculative actions or automatic undo.
+The separate voice command uses CPAL for audio and whisper.cpp for local transcription. The listener converts microphone samples to mono audio at 16 kHz. It checks 10 ms blocks for speech. After a 70 ms pause it prepares a command while the microphone continues to collect audio. More speech invalidates that draft. Push-to-talk waits for key release. Hands-free mode requires a wake phrase and 360 ms of silence. These thresholds do not include time for transcription.
+
+The client keeps the Whisper state and Cua connection open. Navigation commands bypass screenshots. Named clicks query the active window through Cua and use a fresh accessibility token. The client checks the process and window before dispatch. It remembers one inverse action for 30 seconds. Unrecognized instructions can start one Guide turn with the configured vision model.
 
 The HUD uses HTML, CSS and JavaScript. Axum and Tokio provide its HTTP and WebSocket endpoints.

@@ -284,3 +284,122 @@ fn maps_desktop_actions() {
         .is_empty()
     );
 }
+/// Window identity captured at speech onset. Never retarget a pending command.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceWindow {
+    pid: u32,
+    hwnd: usize,
+}
+
+#[cfg(windows)]
+impl VoiceWindow {
+    pub fn current() -> Result<Self> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        let mut pid = 0;
+        let hwnd = unsafe { GetForegroundWindow() };
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        ensure!(pid != 0 && !hwnd.is_null(), "No active window");
+        Ok(Self {
+            pid,
+            hwnd: hwnd as usize,
+        })
+    }
+}
+
+fn exact_token<'a>(state: &'a Value, label: &str) -> Result<&'a str> {
+    ensure!(
+        state["truncated"] != true && state["elements_complete"] == true,
+        "Incomplete control list"
+    );
+    let mut matches = state["elements"]
+        .as_array()
+        .context("No controls")?
+        .iter()
+        .filter(|row| {
+            row["enabled"] == true
+                && row["label"]
+                    .as_str()
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(label))
+                && row["actions"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "invoke"))
+        });
+    let row = matches.next().context("No exact enabled control")?;
+    ensure!(matches.next().is_none(), "Multiple matching controls");
+    row["element_token"]
+        .as_str()
+        .context("Missing control token")
+}
+
+#[cfg(windows)]
+impl CuaDesktop {
+    pub fn voice_step(
+        &self,
+        window: VoiceWindow,
+        action: Option<&Action>,
+        label: Option<&str>,
+        execute: bool,
+    ) -> Result<()> {
+        let VoiceWindow { pid, hwnd } = window;
+        let mut rpc = self.mcp.lock();
+        ensure!(VoiceWindow::current()? == window, "Active window changed");
+        let step = match (action, label) {
+            (None, Some(name)) => {
+                let response = rpc.call(
+                    "get_window_state",
+                    json!({
+                        "pid":pid, "window_id":hwnd, "tree_format":"elements",
+                        "include_screenshot":false, "query":name
+                    }),
+                )?;
+                let state = &response["structuredContent"];
+                ensure!(
+                    state["pid"] == pid && state["window_id"] == hwnd,
+                    "Unexpected accessibility target"
+                );
+                let token = exact_token(state, name)?;
+                json!({"click":{"element_token":token}})
+            }
+            (Some(a @ (Action::Key { .. } | Action::Scroll { .. })), None) => {
+                let (tool, args) = commands(a).pop().context("Empty voice command")?;
+                json!({"tool":tool,"args":args})
+            }
+            _ => anyhow::bail!("Unknown voice action"),
+        };
+        if execute {
+            ensure!(VoiceWindow::current()? == window, "Active window changed");
+            let result = rpc.call(
+                "run_steps",
+                json!({
+                    "pid":pid, "window_id":hwnd,"steps":[step],
+                    "observe":{}, "foreground_fallback":false
+                }),
+            )?;
+            let r = &result["structuredContent"];
+            ensure!(
+                r["executed"] == 1 && r["failed_step"].is_null(),
+                "Cua could not dispatch this action"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn requires_unique_enabled_control() {
+    let row =
+        json!({"label":"Settings","actions":["invoke"],"enabled":true,"element_token":"s1:3"});
+    let mut state = json!({"elements_complete":true,"elements":[row]});
+    assert_eq!(exact_token(&state, "settings").unwrap(), "s1:3");
+    assert!(exact_token(&state, "set").is_err());
+    state["elements"].as_array_mut().unwrap().push(row);
+    assert!(exact_token(&state, "Settings").is_err());
+    state["elements"][1]["enabled"] = json!(false);
+    state["truncated"] = json!(true);
+    assert!(exact_token(&state, "Settings").is_err());
+}
