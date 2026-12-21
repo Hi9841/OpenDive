@@ -9,8 +9,9 @@ try {
         $s.SetOutputToWaveFile($env:OPENDIVE_TEST_WAV)
         $s.Speak("Open Dive, open Google Chrome.")
     } finally { $s.Dispose() }
-    cargo test --release --quiet -- --include-ignored --test-threads=1 --nocapture
-    if ($LASTEXITCODE) {throw 'Voice and desktop checks failed'}
+    cargo test --release --quiet -- --include-ignored --skip real_input --test-threads=1 --nocapture
+    if ($LASTEXITCODE) {throw "Voice and desktop checks failed"}
+    & "$PSScriptRoot\test-input.ps1"
 } finally {
     $env:OPENDIVE_TEST_WAV=$prior
     Pop-Location

@@ -22,6 +22,10 @@ $files=@{
 foreach ($file in $files.Keys) {
     Install-Asset "$dir\$file" "https://huggingface.co/moondream/parakeet-redux/resolve/2bf128600aac4b16946f7ed8372e56117fe5e23b/$file" $files[$file] "$HOME\trit\models\parakeet-redux\$file"
 }
+$q8="parakeet-unified-en-0.6b-Q8_0.gguf"
+$voice="$env:LOCALAPPDATA\OpenDive\parakeet-unified-en-0.6b-q8_0"
+New-Item -ItemType Directory -Force $voice | Out-Null
+Install-Asset "$voice\$q8" "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/843b1b175ace04f5a89d379c79e2518c0d065b25/$q8" "4B50B6DD862BF6E346929AAF4F5EAACEC003BFA3F56462D6C874B41EF2F38795" "$HOME\trit\models\parakeet-unified-en-0.6b-q8_0\$q8"
 $archive="$PSScriptRoot\target\bridge.tgz"
 Install-Asset $archive 'https://registry.npmjs.org/@baldaworks/codex-acp-win32-x64/-/codex-acp-win32-x64-1.13.0.tgz' 'C81A9F8B9170476A579F90D0F0975A8C57DBA4EB229D995D66B924F8A56CF6BC'
 $binary="$PSScriptRoot\target\bridge\package\bin\codex-acp.exe"

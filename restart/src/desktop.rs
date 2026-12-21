@@ -111,208 +111,175 @@ impl Frame {
     }
     pub fn run(&self, line: &str, driver: &mut Mcp, visible: bool, execute: bool) -> Result<bool> {
         self.check()?;
-        let mut inputs = Vec::new();
-        let mut target = None;
-        let mut app = None;
-        let mut preview = false;
-        if let Some(s) = line.strip_prefix("done ") {
-            println!("{}", serde_json::from_str::<String>(s)?);
-            return Ok(true);
-        }
-        if let Some(s) = line.strip_prefix("open ") {
-            let name = serde_json::from_str::<String>(s)?.to_lowercase();
-            ensure!(
-                !name.is_empty() && name.len() < 128 && !name.contains(char::is_control),
-                "Invalid application name"
-            );
-            app = Some(name)
-        } else if let Some(s) = line.strip_prefix("type ") {
-            let text = serde_json::from_str::<String>(s)?;
-            ensure!(
-                !text.is_empty() && text.len() <= 2000 && !text.contains(char::is_control),
-                "Invalid text"
-            );
-            for ch in text.encode_utf16() {
-                keys(&mut inputs, 0, ch, KEYEVENTF_UNICODE)
+        use freefall_client_core::{
+            backend::Input,
+            lines::{self, Line},
+            plan::{Mapping, plan},
+            protocol::Mode,
+        };
+        use freefall_gate::{Action, Platform, Rules};
+        use freefall_lines::{Parsed, commands::format_command, parse_line};
+        use freefall_windows::win::input::WinInput;
+        let right = line
+            .strip_prefix("right ")
+            .map(|tail| format!("click {tail} right"));
+        let parsed = parse_line(
+            right.as_deref().unwrap_or(line),
+            Some(self.width.into()),
+            Some(self.height.into()),
+            0,
+            None,
+            true,
+        );
+        let cmd = match parsed {
+            Some(Parsed::Command(c)) => c,
+            Some(Parsed::Rejected(r)) => bail!("Freefall rejected the line: {}", r.reason),
+            None => bail!("Expected a Freefall command"),
+        };
+        let text = cmd
+            .args
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let verb = cmd.verb.as_str();
+        let map = Mapping {
+            region: [
+                self.rect.left as f64,
+                self.rect.top as f64,
+                (self.rect.right - self.rect.left) as f64,
+                (self.rect.bottom - self.rect.top) as f64,
+            ],
+            frame: [self.width as u32, self.height as u32],
+        };
+        let position = |x, y| -> Result<(i32, i32)> {
+            let (x, y) = map.to_global(x, y).map_err(anyhow::Error::msg)?;
+            Ok((x.floor() as i32, y.floor() as i32))
+        };
+        let action = match verb {
+            "say" | "done" => {
+                println!("{text}");
+                return Ok(true);
             }
-        } else {
-            let parts: Vec<_> = line.split_whitespace().collect();
-            match parts.as_slice() {
-                ["click" | "double" | "right" | "point" | "move", x, y]
-                | ["scroll", x, y, "0", _] => {
-                    let (x, y) = (x.parse::<i32>()?, y.parse::<i32>()?);
-                    ensure!(
-                        (0..self.width).contains(&x) && (0..self.height).contains(&y),
-                        "Outside frame"
-                    );
-                    let r = self.rect;
-                    target = Some((
-                        r.left + x * (r.right - r.left) / self.width,
-                        r.top + y * (r.bottom - r.top) / self.height,
-                    ));
-                    if parts[0] == "point" {
-                        preview = true
-                    } else if parts[0] == "move" {
-                    } else if parts[0] != "scroll" {
-                        let flags = if parts[0] == "right" {
-                            [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]
-                        } else {
-                            [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]
-                        };
-                        for _ in 0..if parts[0] == "double" { 2 } else { 1 } {
-                            for flag in flags {
-                                inputs.push(mouse(flag, 0))
-                            }
-                        }
-                    } else {
-                        let delta = parts[4].parse::<i32>()?;
-                        ensure!((-5..=5).contains(&delta) && delta != 0, "Invalid scroll");
-                        inputs.push(mouse(MOUSEEVENTF_WHEEL, delta * 120))
+            "point_at" => {
+                let (x, y) = position(cmd.int("x"), cmd.int("y"))?;
+                if visible {
+                    driver.point(x, y)?;
+                }
+                return Ok(true);
+            }
+            "open" => Line::Open {
+                target: text.to_lowercase(),
+            },
+            "press" => {
+                let keys: Vec<String> = serde_json::from_value(cmd.args["keys"].clone())?;
+                ensure!(
+                    keys.iter()
+                        .any(|k| !matches!(k.as_str(), "cmd" | "control" | "option" | "shift")),
+                    "Modifier alone"
+                );
+                Line::Press { keys }
+            }
+            "type" => {
+                ensure!(!text.contains(char::is_control), "Invalid text");
+                Line::Type { text: text.into() }
+            }
+            "move" | "click" | "double" | "drag" | "scroll" | "wait" => {
+                lines::parse(&format_command(&cmd)).map_err(anyhow::Error::msg)?
+            }
+            _ => bail!("Unsupported action {verb}"),
+        };
+        let mut gate = freefall_gate::Command {
+            verb: cmd.verb.clone(),
+            ..Default::default()
+        };
+        match &action {
+            Line::Press { keys } => gate.keys = Some(keys.clone()),
+            Line::Type { text } => gate.text = Some(text.clone()),
+            Line::Scroll { dx, dy, .. } => ensure!(
+                dx.unsigned_abs().max(dy.unsigned_abs()) <= 2000,
+                "Scroll too far"
+            ),
+            Line::Wait { ms } => {
+                if execute {
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(*ms) {
+                        self.check()?;
+                        sleep(Duration::from_millis(20));
                     }
                 }
-                ["press", key] => chord(&mut inputs, key)?,
-                _ => bail!("Unsupported planner output"),
+                return Ok(!execute);
             }
+            _ => {}
         }
+        let rules = Rules::new(Platform::host());
+        let verdict = rules.rule_check(&gate, &[]);
+        if let Some(v) = &verdict {
+            ensure!(v.action != Action::Deny, "Blocked: {}", v.reason)
+        }
+        let approval = rules.needs_risk_check(&gate, &[])
+            || verdict.is_some_and(|v| v.action == Action::Confirm)
+            || matches!(
+                action,
+                Line::Open { .. }
+                    | Line::Drag { .. }
+                    | Line::Type { .. }
+                    | Line::Click { .. }
+                    | Line::Double { .. }
+            );
+        let events = plan(&action, &map).map_err(anyhow::Error::msg)?;
+        let target = action.point().map(|(x, y)| position(x, y)).transpose()?;
+        let end = if let Line::Drag { x2, y2, .. } = action {
+            Some(position(x2, y2)?)
+        } else {
+            None
+        };
         println!("Proposed {line}");
         if visible && let Some((x, y)) = target {
             driver.point(x, y)?;
         }
-        if !execute || preview {
+        if !execute {
             return Ok(true);
         }
-        println!("F8 to approve this action. Esc cancels.");
-        let start = Instant::now();
-        let mut armed = false;
-        loop {
-            self.check()?;
-            ensure!(
-                start.elapsed() < Duration::from_secs(20),
-                "Approval expired"
-            );
-            if !held(VK_F8) {
-                armed = true
-            } else if armed {
-                break;
-            }
-            sleep(Duration::from_millis(15));
-        }
-        ensure!(
-            ![VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-                .into_iter()
-                .any(held),
-            "Release modifiers"
-        );
-        if let Some((x, y)) = target {
-            unsafe {
+        if approval {
+            println!("F8 approves this action. Esc cancels.");
+            let start = Instant::now();
+            let mut armed = false;
+            loop {
+                self.check()?;
                 ensure!(
-                    GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == self.window,
-                    "Another window covers the target"
+                    start.elapsed() < Duration::from_secs(20),
+                    "Approval expired"
                 );
-                ensure!(SetCursorPos(x, y) != 0, "Pointer move failed");
+                if !held(VK_F8) {
+                    armed = true
+                } else if armed {
+                    break;
+                }
+                sleep(Duration::from_millis(15));
             }
         }
         self.check()?;
-        if let Some(name) = app {
-            driver.open_app(&name, false, true)?;
+        if let Line::Open { target } = action {
+            driver.open_app(&target, false, true)?;
             if visible {
                 driver.indicate()?;
             }
             return Ok(false);
-        } else if !inputs.is_empty() {
+        }
+        for (x, y) in target.into_iter().chain(end) {
             ensure!(
-                unsafe {
-                    SendInput(
-                        inputs.len() as u32,
-                        inputs.as_ptr(),
-                        size_of::<INPUT>() as i32,
-                    )
-                } == inputs.len() as u32,
-                "Windows rejected input"
+                unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } == self.window,
+                "Another window covers the target"
             );
         }
-        sleep(Duration::from_millis(350));
-
+        let mut input = WinInput::default();
+        input
+            .post(&events, Mode::Drive, None)
+            .map_err(anyhow::Error::msg)?;
+        if visible && let Some((x, y)) = end {
+            driver.point(x, y)?;
+        }
+        sleep(Duration::from_millis(250));
         Ok(false)
     }
-}
-fn mouse(flags: u32, data: i32) -> INPUT {
-    let mut i: INPUT = unsafe { zeroed() };
-    i.r#type = INPUT_MOUSE;
-    i.Anonymous.mi.dwFlags = flags;
-    i.Anonymous.mi.mouseData = data as u32;
-    i
-}
-fn keys(out: &mut Vec<INPUT>, key: u16, scan: u16, flags: u32) {
-    for extra in [0, KEYEVENTF_KEYUP] {
-        let mut i: INPUT = unsafe { zeroed() };
-        i.r#type = INPUT_KEYBOARD;
-        i.Anonymous.ki.wVk = key;
-        i.Anonymous.ki.wScan = scan;
-        i.Anonymous.ki.dwFlags = flags | extra;
-        out.push(i)
-    }
-}
-
-fn chord(out: &mut Vec<INPUT>, spec: &str) -> Result<()> {
-    let spec = spec.to_ascii_lowercase();
-    let mut parts = spec.split('+').collect::<Vec<_>>();
-    let key = match parts.pop().unwrap() {
-        "enter" | "return" => VK_RETURN,
-        "tab" => VK_TAB,
-        "backspace" => VK_BACK,
-        "escape" | "esc" => VK_ESCAPE,
-        "space" => VK_SPACE,
-        "left" => VK_LEFT,
-        "right" => VK_RIGHT,
-        "up" => VK_UP,
-        "down" => VK_DOWN,
-        "home" => VK_HOME,
-        "end" => VK_END,
-        "pageup" => VK_PRIOR,
-        "pagedown" => VK_NEXT,
-        "delete" => VK_DELETE,
-        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-            k.as_bytes()[0].to_ascii_uppercase() as u16
-        }
-        k if k.starts_with('f') && k[1..].parse::<u16>().is_ok_and(|n| (1..=12).contains(&n)) => {
-            VK_F1 + k[1..].parse::<u16>()? - 1
-        }
-        _ => bail!("Unsupported key"),
-    };
-    ensure!(parts.len() <= 3, "Too many modifiers");
-    let mut releases = Vec::new();
-    for part in parts {
-        let modifier = match part {
-            "ctrl" | "control" => VK_CONTROL,
-            "shift" => VK_SHIFT,
-            "alt" => VK_MENU,
-            _ => bail!("Invalid modifier"),
-        };
-        keys(out, modifier, 0, 0);
-        releases.push(out.pop().unwrap());
-    }
-    keys(
-        out,
-        key,
-        0,
-        if matches!(
-            key,
-            VK_LEFT
-                | VK_RIGHT
-                | VK_UP
-                | VK_DOWN
-                | VK_HOME
-                | VK_END
-                | VK_PRIOR
-                | VK_NEXT
-                | VK_DELETE
-        ) {
-            KEYEVENTF_EXTENDEDKEY
-        } else {
-            0
-        },
-    );
-    out.extend(releases.into_iter().rev());
-    Ok(())
 }

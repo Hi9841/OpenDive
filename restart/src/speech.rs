@@ -6,8 +6,17 @@ use std::{
     time::{Duration, Instant},
 };
 pub fn load(cpu: bool) -> Result<trit::Trit> {
-    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
-        .join("OpenDive/parakeet-redux");
+    let path =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?).join("OpenDive");
+    let (folder, name) = if std::env::var_os("OPENDIVE_REDUX").is_some() {
+        ("parakeet-redux", "Parakeet Redux")
+    } else {
+        (
+            "parakeet-unified-en-0.6b-q8_0",
+            "Parakeet Unified English Q8",
+        )
+    };
+    let path = path.join(folder);
     let model = trit::Trit::load_with(
         &path,
         &trit::LoadOptions {
@@ -21,7 +30,7 @@ pub fn load(cpu: bool) -> Result<trit::Trit> {
     )
     .map_err(anyhow::Error::msg)?;
     eprintln!(
-        "Parakeet Redux on {}",
+        "{name} on {}",
         if trit::gpu_weight_bytes() > 0 {
             trit::gpu_path()
         } else {
@@ -31,6 +40,16 @@ pub fn load(cpu: bool) -> Result<trit::Trit> {
     Ok(model)
 }
 pub fn listen(model: &trit::Trit, wake: &str) -> Result<String> {
+    record(model, wake, false)
+}
+pub fn confirm(model: &trit::Trit) -> Result<bool> {
+    let answer = record(model, "", true)?;
+    Ok(matches!(
+        answer.to_ascii_lowercase().as_str(),
+        "yes" | "yes please" | "confirm" | "correct"
+    ))
+}
+fn microphone() -> Result<(cpal::Stream, mpsc::Receiver<Vec<f32>>, usize)> {
     let mic = cpal::default_host()
         .default_input_device()
         .context("No microphone")?;
@@ -62,14 +81,25 @@ pub fn listen(model: &trit::Trit, wake: &str) -> Result<String> {
         _ => bail!("Unsupported microphone format"),
     };
     stream.play()?;
+    Ok((stream, rx, cfg.sample_rate.0 as usize))
+}
+fn record(model: &trit::Trit, wake: &str, confirm: bool) -> Result<String> {
+    let (_stream, rx, rate) = microphone()?;
     let mut audio = Vec::new();
-    let rate = cfg.sample_rate.0 as usize;
     let mut quiet = 0;
     let mut active = false;
-    let mut awake = false;
-    eprintln!("Say {wake} and your request. Esc cancels.");
+    let mut awake = confirm;
+    let start = Instant::now();
+    if confirm {
+        println!("Say yes or no.")
+    } else {
+        eprintln!("Say {wake} and your request. Esc cancels.");
+    }
     loop {
         crate::check_stop()?;
+        if confirm && !active && start.elapsed() > Duration::from_secs(15) {
+            return Ok(String::new());
+        }
         let data = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(v) => v,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -93,6 +123,9 @@ pub fn listen(model: &trit::Trit, wake: &str) -> Result<String> {
             audio.clear();
             quiet = 0;
             if let Some(goal) = authorized(&words, wake, awake) {
+                if confirm {
+                    return Ok(goal.into());
+                }
                 if goal.is_empty() {
                     awake = true;
                     eprintln!("Listening");
@@ -152,4 +185,102 @@ fn wake_required() {
     );
     assert_eq!(authorized("OpenDiver", "opendive", false), None);
     assert_eq!(authorized("open Chrome", "opendive", false), None);
+}
+
+// The ACP receive loop and each dispatch poll the same bounded microphone queue.
+// Only interruption words can affect the current task. Nothing here grants consent.
+struct InterruptAudio {
+    _stream: cpal::Stream,
+    rx: mpsc::Receiver<Vec<f32>>,
+    rate: usize,
+    model: std::rc::Rc<trit::Trit>,
+    samples: Vec<f32>,
+    quiet: usize,
+    decoded: usize,
+}
+thread_local! {
+    static AUDIO:std::cell::RefCell<Option<InterruptAudio>>=const{std::cell::RefCell::new(None)};
+}
+pub struct Interrupt;
+impl Interrupt {
+    pub fn start(model: &std::rc::Rc<trit::Trit>) -> Result<Self> {
+        let (_stream, rx, rate) = microphone()?;
+        AUDIO.with(|slot| {
+            *slot.borrow_mut() = Some(InterruptAudio {
+                _stream,
+                rx,
+                rate,
+                model: model.clone(),
+                samples: vec![],
+                quiet: 0,
+                decoded: 0,
+            })
+        });
+        Ok(Self)
+    }
+}
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        AUDIO.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+fn stop_phrase(words: &str) -> bool {
+    let s = words
+        .trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+        .to_lowercase();
+    matches!(
+        s.as_str(),
+        "stop"
+            | "stop now"
+            | "cancel"
+            | "pause"
+            | "stop please"
+            | "please stop"
+            | "open dive stop"
+            | "opendive stop"
+    )
+}
+pub fn check_interrupt() -> Result<()> {
+    AUDIO.with(|slot| {
+        let mut audio = slot.borrow_mut();
+        let Some(a) = audio.as_mut() else {
+            return Ok(());
+        };
+        loop {
+            let data = match a.rx.try_recv() {
+                Ok(data) => data,
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => bail!("Voice interruption unavailable"),
+            };
+            if data.iter().map(|x| x * x).sum::<f32>() > 0.0001 * data.len() as f32 {
+                a.quiet = 0
+            } else if a.samples.is_empty() {
+                continue;
+            } else {
+                a.quiet += data.len()
+            }
+            a.samples.extend(data);
+            let end = a.quiet >= a.rate / 5 || a.samples.len() >= a.rate * 3;
+            if end || a.samples.len() >= a.decoded + a.rate / 2 {
+                let pcm = trit::resample(&a.samples, a.rate as u32).map_err(anyhow::Error::msg)?;
+                let words = a.model.transcribe(&pcm);
+                ensure!(!stop_phrase(&words), "Voice stopped this task");
+                a.decoded = a.samples.len();
+                if end {
+                    a.samples.clear();
+                    a.decoded = 0;
+                    a.quiet = 0;
+                }
+            }
+        }
+    })
+}
+#[test]
+fn interruption_only() {
+    assert!(stop_phrase("Stop!"));
+    assert!(stop_phrase("Please stop."));
+    assert!(!stop_phrase("Open the stop sign image"));
+    assert!(!stop_phrase("Yes"));
 }

@@ -1,6 +1,6 @@
 # OpenDive for Windows
 
-This Rust workspace ports a subset of [Freefall's line commands](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/commands.py) and its separation of planning, approval and execution. Credit goes to the Freefall contributors. See [their MIT license](third-party/Freefall-LICENSE). OpenDive uses [Cua Driver 0.82.1](https://github.com/trycua/cua) for its agent cursor, app catalog, launch and focus. Windows SendInput delivers the approved mouse and keyboard input.
+OpenDive uses the [Freefall Rust crates](https://github.com/walidboulanouar/freefall/tree/67d375713405aab12cea4bc5eadab121d822af71/clients) directly. Cargo pins the command grammar, safety rules, event planner, Windows input backend and user takeover monitor to the same revision. Credit goes to the Freefall contributors under [their MIT license](third-party/Freefall-LICENSE). [Cua Driver](https://github.com/trycua/cua) provides the agent cursor and app lookup. The controller uses Rust and runs without a Python service.
 
 ## Start
 
@@ -20,7 +20,7 @@ If the browser does not open, run `.\login.ps1 -DeviceCode` from this directory 
 
 The check command sends a generated red square to the selected model. It uses your subscription and does not capture the desktop.
 
-Test [Trit](https://github.com/Hi9841/trit) with [Parakeet Redux](https://huggingface.co/moondream/parakeet-redux) locally. Say "OpenDive, open Google Chrome" and pause. Use `--cpu` to disable GPU selection.
+Test [Trit](https://github.com/Hi9841/trit) with [Parakeet Unified English Q8](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) locally. Set `$env:OPENDIVE_REDUX=1` before launching to use the smaller [Redux model](https://huggingface.co/moondream/parakeet-redux). Say "OpenDive, open Google Chrome" and pause. Use `--cpu` to disable GPU selection.
 
 ```powershell
 .\target\release\opendive.exe listen
@@ -44,10 +44,12 @@ Run the voice assistant from this directory.
 
 Say "OpenDive, open Google Chrome" or "OpenDive, switch to Notepad". OpenDive prints what it heard and acts on exact app matches without F8. It listens for the wake word again after each task. Hold Esc to exit. Use `--hide-pointer` to disable the Cua arrow.
 
-For a screen task, focus the target window before speaking. The planner can propose clicks, double-clicks, right-clicks, scrolling, pointing, motion, typing, keyboard shortcuts and app launches. Review the proposal in the console and press F8 in the target window to approve it. An approved launch can continue on the new app. Unexpected focus changes stop the task. Omit `--execute` for a preview. Use `--goal "Read the heading"` for a single typed request with a three-second window switch delay.
+Say "OpenDive, make Google Chrome full screen" to focus Chrome and request full screen. OpenDive checks the window bounds before and after F11. If a phrase sounds similar but the target is ambiguous, it asks for spoken confirmation. This operation stays local.
 
-The default model is `gpt-6-luna`. Automatic effort chooses `minimal` first and `low` second. A missing model or unsupported explicit effort stops the run. The default limit is ten planner turns. Each sends one image up to 1280 pixels wide. OpenDive parses streamed text as each line completes and permits one command per image. The microphone pauses during execution.
+For a screen task, focus the target window before speaking. Freefall checks each command. Navigation and scrolling can run automatically. Clicks, dragging, typing and other actions flagged for review require F8. Esc cancels. Manual input interrupts the current plan. During voice-driven screen tasks, say "stop", "cancel" or "pause" to stop pending actions. The controller checks speech while waiting for ACP responses and before dispatch. An action already sent to Windows may finish.
+
+The default model is `gpt-6-luna`. Automatic effort tries `minimal` and then `low`. The planner has a ten-command budget and can stream up to four independent keyboard commands per image. A pointer or app change needs a fresh image. Images are up to 1280 pixels wide. This Windows build does not yet port the full Freefall UI, the task queue, drawing tools, all accessibility commands or continuous video.
 
 ## Checks
 
-Run `.\test-voice.ps1` on a visible Windows desktop with Chrome installed. It synthesizes a wake phrase and command, transcribes the WAV with Trit, focuses Chrome and checks the Cua cursor window. It also runs command validation and simulated ACP tests. Use `check` to verify live model access with a generated image.
+Run `.\test-voice.ps1` with Chrome installed. It synthesizes a voice command, focuses Chrome, verifies the Cua cursor and tests Tab in a temporary Windows form. The default suite runs locally. Set `$env:OPENDIVE_TEST_ACP=1` to have the Tab test request its command from the signed-in model with a synthetic image. This uses subscription quota.

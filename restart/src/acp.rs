@@ -73,14 +73,13 @@ impl Acp {
         Ok(cwd)
     }
     pub fn connect(probe: bool) -> Result<(Self, Value)> {
-        let mut cmd = Command::new(
-            std::env::current_exe()?
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("bridge/package/bin/codex-acp.exe"),
+        let mut root = std::env::current_exe()?;
+        while root.pop() && root.file_name().is_some_and(|f| f != "target") {}
+        ensure!(
+            root.file_name().is_some_and(|f| f == "target"),
+            "Run the binary from the build directory"
         );
+        let mut cmd = Command::new(root.join("bridge/package/bin/codex-acp.exe"));
         let cwd = Self::isolate(&mut cmd)?;
         if let Some(dir) = std::env::var_os("APPDATA") {
             let bin=std::path::PathBuf::from(dir).join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin");
