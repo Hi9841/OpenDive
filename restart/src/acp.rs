@@ -43,13 +43,31 @@ fn effort(options: &[String], requested: &str) -> Result<String> {
     bail!("Effort {requested} unavailable. Choose from {options:?}")
 }
 impl Acp {
+    pub fn device_login() -> Result<()> {
+        let mut cmd = Command::new("codex.cmd");
+        Self::isolate(&mut cmd)?;
+        let status = cmd
+            .args([
+                "-c",
+                "forced_login_method=chatgpt",
+                "login",
+                "--device-auth",
+            ])
+            .status()
+            .context("Install the Codex CLI for device sign-in")?;
+        ensure!(
+            status.success(),
+            "Device sign-in failed. Try browser login with .\\login.ps1"
+        );
+        Ok(())
+    }
     pub fn login(&mut self) -> Result<()> {
         eprintln!("Complete ChatGPT sign-in in your browser. Esc cancels.");
         self.call("authenticate", json!({"methodId":"chatgpt"}), |_| Ok(()))?;
         println!("Signed in with ChatGPT");
         Ok(())
     }
-    pub fn connect(probe: bool) -> Result<(Self, Value)> {
+    fn isolate(cmd: &mut Command) -> Result<std::path::PathBuf> {
         let home =
             std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
                 .join("OpenDive");
@@ -57,41 +75,47 @@ impl Acp {
         let profile = home.join("codex");
         std::fs::create_dir_all(&cwd)?;
         std::fs::create_dir_all(&profile)?;
-        let mut process = Command::new(
+        cmd.env("CODEX_HOME", profile)
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY")
+            .env_remove("CODEX_ACCESS_TOKEN")
+            .env_remove("OPENAI_BASE_URL")
+            .current_dir(&cwd);
+        Ok(cwd)
+    }
+    pub fn connect(probe: bool) -> Result<(Self, Value)> {
+        let mut cmd = Command::new(
             std::env::current_exe()?
                 .parent()
                 .unwrap()
                 .parent()
                 .unwrap()
                 .join("adapter/package/bin/codex-acp.exe"),
-        )
-        .env("CODEX_HOME", profile)
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("CODEX_API_KEY")
-        .env_remove("OPENAI_BASE_URL")
-        .current_dir(&cwd)
-        .args([
-            "-c",
-            "forced_login_method=chatgpt",
-            "-c",
-            "sandbox_mode=read-only",
-            "-c",
-            "approval_policy=never",
-            "-c",
-            "web_search=disabled",
-            "-c",
-            "features.shell_tool=false",
-            "-c",
-            "features.apps=false",
-            "-c",
-            "features.multi_agent=false",
-            "-c",
-            "shell_environment_policy.inherit=none",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("Run setup.ps1 first")?;
+        );
+        let cwd = Self::isolate(&mut cmd)?;
+        let mut process = cmd
+            .args([
+                "-c",
+                "forced_login_method=chatgpt",
+                "-c",
+                "sandbox_mode=read-only",
+                "-c",
+                "approval_policy=never",
+                "-c",
+                "web_search=disabled",
+                "-c",
+                "features.shell_tool=false",
+                "-c",
+                "features.apps=false",
+                "-c",
+                "features.multi_agent=false",
+                "-c",
+                "shell_environment_policy.inherit=none",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("Run setup.ps1 first")?;
         let reader = BufReader::new(process.stdout.take().unwrap());
         let (tx, replies) = mpsc::sync_channel(64);
         std::thread::spawn(move || {
@@ -202,8 +226,13 @@ impl Acp {
             crate::check_stop()?;
             ensure!(
                 start.elapsed()
-                    < Duration::from_secs(if method == "authenticate" { 300 } else { 90 }),
-                "ACP timeout"
+                    < Duration::from_secs(if method == "authenticate" { 900 } else { 90 }),
+                "{}",
+                if method == "authenticate" {
+                    "Browser sign-in expired. Run .\\login.ps1 -DeviceCode in your own terminal."
+                } else {
+                    "ACP timeout"
+                }
             );
             let line = match self.replies.recv_timeout(Duration::from_millis(40)) {
                 Ok(s) => s,

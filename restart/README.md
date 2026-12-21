@@ -1,4 +1,4 @@
-﻿# OpenDive for Windows
+# OpenDive for Windows
 
 This Rust workspace ports a subset of [Freefall's line commands](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/commands.py) and its separation of planning, approval and execution. Credit goes to the Freefall contributors. See [their MIT license](third-party/Freefall-LICENSE). OpenDive reuses its Windows pointer overlay.
 
@@ -14,6 +14,8 @@ Use Windows x64 with Rust, Forge and the Visual Studio C++ build tools. Run thes
 ```
 
 The [Codex ACP adapter](https://github.com/zed-industries/codex-acp) opens ChatGPT sign-in in your browser. It uses a separate profile in `%LOCALAPPDATA%\OpenDive\codex`. The adapter receives no OpenAI or Codex API key from your shell. Model availability depends on the signed-in account and adapter.
+
+Browser sign-in expires after 15 minutes. If the browser does not open, run `.\login.ps1 -DeviceCode` from this directory in your own terminal with the Codex CLI installed. Follow the displayed instructions and keep the code private. Both sign-in paths check access by opening an ACP session and listing available models.
 
 Test [Trit](https://github.com/Hi9841/trit) with [Parakeet Redux](https://huggingface.co/moondream/parakeet-redux) locally. Say "OpenDive, open Google Chrome" and pause. Use `--cpu` to disable GPU selection.
 

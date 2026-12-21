@@ -1,3 +1,6 @@
+param([switch]$DeviceCode)
 $ErrorActionPreference='Stop'
-& "$PSScriptRoot\target\release\opendive.exe" login
-if ($LASTEXITCODE) { throw 'ChatGPT sign-in failed' }
+$flags=@('login')
+if ($DeviceCode) { $flags+='--device-code' }
+& "$PSScriptRoot\target\release\opendive.exe" @flags
+if ($LASTEXITCODE) { throw 'Could not verify a ChatGPT session. See the message above.' }

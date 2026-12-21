@@ -21,7 +21,10 @@ struct Args {
 #[derive(Subcommand)]
 enum Mode {
     Probe,
-    Login,
+    Login {
+        #[arg(long)]
+        device_code: bool,
+    },
     Models,
     Transcribe {
         wav: std::path::PathBuf,
@@ -53,8 +56,17 @@ fn main() -> Result<()> {
     }
     let args = Args::parse();
     match args.command {
-        Mode::Login => {
-            acp::Acp::connect(true)?.0.login()?;
+        Mode::Login { device_code } => {
+            if device_code {
+                acp::Acp::device_login()?;
+            } else {
+                acp::Acp::connect(true)?.0.login()?;
+            }
+            let (_, settings) = acp::Acp::connect(false)?;
+            println!(
+                "Available models: {}",
+                acp::choices(&settings, "model").join(", ")
+            );
         }
         Mode::Probe => {
             acp::Acp::connect(true)?;
