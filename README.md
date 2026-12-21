@@ -1,5 +1,7 @@
 # OpenDive
 
+**[Start with the new Rust version](restart/README.md)** for ChatGPT through ACP and local Parakeet speech recognition through Trit. The rest of this page documents the earlier Windows prototype.
+
 OpenDive is an experimental Windows desktop assistant. Say "OpenDive" or hold Right Ctrl to speak. A floating indicator shows when the app listens, reads your screen or has an answer. It leaves your active window in focus.
 
 [**Cua Driver**](https://github.com/trycua/cua) by the Cua team provides desktop screenshots, mouse input and keyboard input. OpenDive uses the [0.82.1 Windows x64 release](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.82.1) through MCP. The driver runs as a separate process.

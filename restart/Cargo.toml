@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "opendive"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+cpal = "0.15"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde_json = "1"
+trit = { git = "https://github.com/Hi9841/trit", rev = "c3917e69568998efc54ad50e3956b5306e089aa8" }
+windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader","Win32_Foundation","Win32_Graphics_Gdi","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging","Win32_UI_HiDpi"] }
