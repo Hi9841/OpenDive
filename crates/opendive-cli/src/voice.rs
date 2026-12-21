@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAP
 use zeroize::Zeroizing;
 
 mod live;
+mod omni;
 mod task;
 
 fn held(k: u16) -> bool {
@@ -408,6 +409,7 @@ fn wake() -> &'static str {
 fn start_mic<T: cpal::SizedSample + cpal::Sample>(
     mic: &cpal::Device,
     config: &cpal::StreamConfig,
+    tap: omni::Tap,
 ) -> Result<(cpal::Stream, Samples, Arc<AtomicBool>)>
 where
     f32: cpal::FromSample<T>,
@@ -425,6 +427,7 @@ where
         config,
         move |data: &[T], _| {
             let mut v = dest.lock().unwrap();
+            let first = v.len();
             for frame in data.chunks_exact(channels) {
                 sum += frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
                 count += 1;
@@ -438,6 +441,7 @@ where
                     sum = 0.;
                 }
             }
+            tap.append(&v[first..]);
         },
         move |_| error.store(true, Ordering::Release),
         None,
@@ -509,7 +513,21 @@ fn detect(
             turn.scanned = speech.scanned;
             let partial = transcribe(state, &speech.samples[speech.onset..])?;
             if prefix.is_empty() {
-                turn.update(&partial, !awake, window, cfg, desktop)?;
+                let plan = Plan::parse(&partial, !awake);
+                if matches!(
+                    plan,
+                    Plan::Task(_)
+                        | Plan::Sequence(_)
+                        | Plan::Question(_)
+                        | Plan::Scroll(_)
+                        | Plan::Arrange(_)
+                ) || (partial.contains(" then ") && (awake || plan != Plan::Ignore))
+                {
+                    turn.begin(cfg, &speech.samples[speech.onset..], &audio)?;
+                }
+                if turn.allow_actions {
+                    turn.update(&partial, !awake, window, cfg, desktop)?;
+                }
             }
         }
         // Keep audio memory bounded even if a speaker never pauses.
@@ -575,7 +593,7 @@ fn detect(
                     crate::pill::listening();
                 }
                 if let Some((turn, _, _)) = live.as_mut() {
-                    **turn = live::Turn::default();
+                    turn.reset();
                 }
                 speech = Speech::default();
                 target = None;
@@ -586,7 +604,17 @@ fn detect(
                 crate::pill::idle();
                 return Ok(Some((VoiceWindow::current()?, Plan::Ignore)));
             }
-            let plan = if let Some((turn, _, _)) = live {
+            let plan = if let Some((turn, cfg, _)) = live {
+                if matches!(
+                    plan,
+                    Plan::Task(_)
+                        | Plan::Sequence(_)
+                        | Plan::Question(_)
+                        | Plan::Scroll(_)
+                        | Plan::Arrange(_)
+                ) {
+                    turn.begin(cfg, &speech.samples[speech.onset..], &audio)?;
+                }
                 turn.remaining(plan)?
             } else {
                 plan
@@ -678,10 +706,16 @@ pub async fn listen(
         "Select a microphone at 16 kHz or higher"
     );
 
+    let engine = omni::Engine::open(&cfg)?;
+    ensure!(
+        engine.is_none() || free,
+        "Continuous input requires -HandsFree"
+    );
+    let tap = omni::Tap::default();
     let (stream, audio, failed) = match format.sample_format() {
-        cpal::SampleFormat::F32 => start_mic::<f32>(&mic, &config)?,
-        cpal::SampleFormat::I16 => start_mic::<i16>(&mic, &config)?,
-        cpal::SampleFormat::U16 => start_mic::<u16>(&mic, &config)?,
+        cpal::SampleFormat::F32 => start_mic::<f32>(&mic, &config, tap.clone())?,
+        cpal::SampleFormat::I16 => start_mic::<i16>(&mic, &config, tap.clone())?,
+        cpal::SampleFormat::U16 => start_mic::<u16>(&mic, &config, tap.clone())?,
         _ => anyhow::bail!("Unsupported microphone format"),
     };
     if !free {
@@ -712,14 +746,19 @@ pub async fn listen(
             audio.lock().unwrap().clear();
             stream.play()?;
         }
-        let mut turn = live::Turn::default();
+        let mut turn = live::Turn {
+            engine: engine.clone(),
+            tap: tap.clone(),
+            allow_actions: execute,
+            ..Default::default()
+        };
         let command = match detect(
             &mut state,
             free,
             audio.clone(),
             failed.clone(),
             || Ok(stream.pause()?),
-            (execute && free).then_some((&mut turn, &cfg, &desktop)),
+            ((execute || engine.is_some()) && free).then_some((&mut turn, &cfg, &desktop)),
         ) {
             Ok(command) => command,
             Err(e) if !failed.load(Ordering::Acquire) && turn.video.is_some() => {
@@ -793,7 +832,21 @@ pub async fn listen(
             continue;
         }
         if let Plan::Question(text) = plan {
-            let question = ask(&mut vision, &mut cfg, &mut desktop, &text);
+            let question = async {
+                if let Some(video) = turn.video.as_ref().filter(|v| v.is_native()) {
+                    crate::pill::show("Reading screen", "", 90);
+                    let answer = video
+                        .infer(format!(
+                            "Answer the spoken question briefly using the current image: {text}"
+                        ))
+                        .await?;
+                    println!("OpenDive: {answer}");
+                    crate::pill::show("OpenDive", &answer, 12);
+                    Ok(())
+                } else {
+                    ask(&mut vision, &mut cfg, &mut desktop, &text).await
+                }
+            };
             let result = tokio::select! {
                 biased;
                 stop=live::interrupt(&mut state,&audio,&failed), if free=>stop,
@@ -1126,8 +1179,43 @@ async fn autonomous_voice_fixture() {
         cfg.inference.model = model;
     }
     let mut vision = crate::vision::Vision::new(&cfg).unwrap();
-    let (window, plan) =
-        replay_voice(&mut state, std::env::var("VOICE_PCM").unwrap().into(), 850).unwrap();
+    let mut turn = live::Turn {
+        engine: omni::Engine::open(&cfg).unwrap(),
+        allow_actions: true,
+        ..Default::default()
+    };
+    let samples: Samples = Arc::default();
+    let tap = turn.tap.clone();
+    let dest = samples.clone();
+    let mut pcm = std::fs::read(std::env::var("VOICE_PCM").unwrap()).unwrap();
+    pcm.extend(vec![0; 16000 * 2 * 55]);
+    std::thread::spawn(move || {
+        for chunk in pcm.chunks(320) {
+            let mut q = dest.lock().unwrap();
+            let first = q.len();
+            q.extend(
+                chunk
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.),
+            );
+            tap.append(&q[first..]);
+            drop(q);
+            sleep(Duration::from_millis(10));
+        }
+    });
+    let (window, plan) = detect(
+        &mut state,
+        true,
+        samples,
+        Arc::new(AtomicBool::new(false)),
+        || Ok(()),
+        Some((&mut turn, &cfg, &desktop)),
+    )
+    .unwrap()
+    .unwrap();
+    if turn.engine.is_some() {
+        assert!(turn.video.as_ref().unwrap().is_native());
+    }
     let hwnd = std::env::var("VOICE_HWND")
         .unwrap()
         .parse::<usize>()
@@ -1137,10 +1225,17 @@ async fn autonomous_voice_fixture() {
         hwnd
     );
     assert!(matches!(plan, Plan::Task(_)), "{plan:?}");
-    let answer = task::run(&mut vision, &mut cfg, &mut desktop, window, plan, None)
-        .await
-        .unwrap()
-        .unwrap();
+    let answer = task::run(
+        &mut vision,
+        &mut cfg,
+        &mut desktop,
+        window,
+        plan,
+        turn.video.take(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     println!("Observed result: {answer}");
     assert!(
         answer
@@ -1156,6 +1251,11 @@ async fn live_overlap_fixture() {
     let mut state = load_model(&std::env::var("PARAKEET_MODEL").unwrap()).unwrap();
     let mut desktop = CuaDesktop::new().unwrap();
     let mut cfg = super::load_config(None).unwrap();
+    if let Ok(model) = std::env::var("OPENDIVE_VISION_MODEL") {
+        cfg.inference.model = model;
+    }
+    let engine = omni::Engine::open(&cfg).unwrap();
+    let tap = omni::Tap::default();
     let hwnd = std::env::var("VOICE_HWND")
         .unwrap()
         .parse::<usize>()
@@ -1166,6 +1266,7 @@ async fn live_overlap_fixture() {
     let failed = Arc::new(AtomicBool::new(false));
     let feed = |file: &str| {
         let samples = audio.clone();
+        let tap = tap.clone();
         let pcm = std::fs::read(std::env::var(file).unwrap()).unwrap();
         std::thread::spawn(move || {
             let mut early = false;
@@ -1178,18 +1279,27 @@ async fn live_overlap_fixture() {
                 if zoom && i * 160 + 1600 < last {
                     early = true;
                 }
-                samples.lock().unwrap().extend(
+                let mut q = samples.lock().unwrap();
+                let first = q.len();
+                q.extend(
                     chunk
                         .chunks_exact(2)
                         .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.),
                 );
+                tap.append(&q[first..]);
+                drop(q);
                 sleep(Duration::from_millis(10));
             }
             samples.lock().unwrap().extend([0.; 16000]);
             early
         })
     };
-    let mut turn = live::Turn::default();
+    let mut turn = live::Turn {
+        engine: engine.clone(),
+        tap: tap.clone(),
+        allow_actions: true,
+        ..Default::default()
+    };
     let source = feed("VOICE_PCM");
     let (window, plan) = detect(
         &mut state,
@@ -1207,6 +1317,9 @@ async fn live_overlap_fixture() {
         "No real maximization before speech ended"
     );
     let (_, before) = turn.first_commit.unwrap();
+    if engine.is_some() {
+        assert!(turn.video.as_ref().unwrap().is_native());
+    }
     let after = turn.video.as_ref().unwrap().frames.load(Ordering::Relaxed);
     println!("Video frames before first live action {before}, at endpoint {after}");
     assert!(before > 0 && after > before);
@@ -1222,12 +1335,18 @@ async fn live_overlap_fixture() {
     .unwrap();
     assert_eq!(unsafe { IsZoomed(hwnd as _) }, 0);
     audio.lock().unwrap().clear();
+    let mut next = live::Turn {
+        engine,
+        tap: tap.clone(),
+        ..Default::default()
+    };
+    next.begin(&cfg, &[], &audio).unwrap();
     let cancel = feed("STOP_PCM");
     let goal = Plan::Task("click settings".into());
     let result = tokio::select! {
         biased;
         stopped=live::interrupt(&mut state,&audio,&failed)=>stopped,
-        _=task::run(&mut vision,&mut cfg,&mut desktop,window,goal,None)=>panic!("Task did not yield to voice")
+        _=task::run(&mut vision,&mut cfg,&mut desktop,window,goal,next.video.take())=>panic!("Task did not yield to voice")
     };
     assert_eq!(result.unwrap_err().to_string(), "Cancelled by voice");
     cancel.join().unwrap();

@@ -52,29 +52,31 @@ Voice commands use the window that had focus when speech started. A focus change
 
 **Test on harmless windows first.** Speech recognition can mishear a command. The wake phrase does not identify the speaker. Named controls can have side effects. Use preview mode for sensitive apps.
 
-Local controls work without a vision model. OpenDive uses a fixed command list for direct actions. It does not run spoken shell commands. Screen questions and requests such as "Summarize this screen" use the vision model. Install Ollama and run `ollama pull qwen2.5vl:7b` once for screen questions. With the default profile, voice mode starts Ollama if necessary and runs its own local Rust proxy. It does not require port 8787. Use -Model to select a local Parakeet INT8 directory with the encoder, joint decoder, vocabulary and config.
+Direct controls use local rules. OpenDive never passes speech to a shell. Use -Model to select a Parakeet INT8 directory. Push-to-talk and read-only PCM replay use the configured screen question server. With the default settings, install Ollama and run `ollama pull qwen2.5vl:7b` once for these questions.
 
 Run .\scripts\test-voice-chrome.ps1 to test hands-free app control with synthesized speech. It opens or focuses Chrome after a standalone wake phrase and a nine-second pause.
 
 ### Live control on Windows
 
-Use an unlocked test desktop. Install [Ollama](https://ollama.com) for screen tasks. The default model is Qwen2.5-VL 7B. To use the smaller [Qwen3-VL 4B Instruct](https://ollama.com/library/qwen3-vl:4b-instruct), run the following commands.
+The hands-free launcher defaults to [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it) with [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13578) and Vulkan. Use a Windows x64 computer with Visual Studio C++ tools and a Vulkan-capable GPU. First use downloads about 3.4 GB of [quantized model files](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF) plus the runtime. The installer checks SHA-256 hashes and compiles the C++ worker. Review the upstream model terms before use.
 
 ```powershell
-ollama pull qwen3-vl:4b-instruct
-.\scripts\voice.ps1 -HandsFree -Execute -VisionModel qwen3-vl:4b-instruct
+.\scripts\setup-omni.ps1
+.\scripts\voice.ps1 -HandsFree -Execute
 ```
 
+Wait for the microphone status before speaking. The worker warms up with synthetic data. After you update OpenDive, rerun setup-omni.ps1 to rebuild the worker. For the optional image-only path, install Ollama, pull qwen3-vl:4b-instruct and add -VisionModel qwen3-vl:4b-instruct to the launcher.
 - Say "OpenDive, maximize this window then restore this window then scroll down." A complete scroll, maximize or restore instruction before "then" can run while you speak. OpenDive checks two partial transcripts before it acts. A correction can stop the remaining steps. It cannot reverse an action that already ran.
 - Say "OpenDive, open Google Chrome then open a new tab." App launches, clicks and typing wait for the end of your instruction. Use up to 12 direct steps. An app switch changes the target for the next step.
 - Say "OpenDive, take over and open Settings in this app and tell me which options are visible." The local model checks the screen after each action. It can request installed apps, named buttons, text entry, scrolling and navigation. Some apps do not expose accessible controls. Check the final result, especially when the app changes slowly.
 - Say "stop" during a running task, use Esc, or move the mouse while the model plans. A new wake phrase interrupts the task and starts another request. Cancellation cannot undo input already sent. Press F8 to approve one proposed input when the badge asks. OpenDive stops if approval expires.
 
-The screen worker starts for recognized live tasks. It keeps the latest masked frame in memory. The speech model processes audio locally. The vision model receives selected frames and text. It does not receive continuous audio. See [privacy limits](docs/ZDR_SPEC.md).
+During live tasks a single Gemma session processes consecutive microphone segments and every captured screen image. It processes input between actions and generates text when OpenDive requests a decision. Parakeet still handles wake detection, interruptions and early reversible commands. Capture cadence follows audio and GPU throughput. A new task starts with a fresh model context. See [privacy limits](docs/ZDR_SPEC.md).
 
-Run these checks one at a time. Both use synthetic speech and a temporary Windows test application. Leave it in front. The first test checks a real window change before the end of speech, concurrent video capture and spoken cancellation. The second checks two changing buttons and a random word against the app state.
+Run these checks one at a time. The first alternates an audio transcription request and an image reading request in one live model session. The desktop checks use synthetic speech and a temporary Windows test app. Leave it in front. They verify mid-speech window changes, concurrent inference, spoken cancellation, two changing buttons and a random result.
 
 ```powershell
+.\scripts\test-omni.ps1
 .\scripts\test-voice-task.ps1 -Live
 .\scripts\test-voice-task.ps1
 ```
@@ -124,6 +126,7 @@ Run cargo test --workspace after the Cua setup script. Desktop tests need an unl
 - [Cua and its contributors](https://github.com/trycua/cua) maintain Cua Driver.
 - [Nosedive by stepupgaming](https://github.com/stepupgaming/nosedive) inspired the push-to-talk controls and short voice commands.
 - [NVIDIA Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), [istupakov's ONNX export](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx), [parakeet-rs](https://github.com/altunenes/parakeet-rs) and [ONNX Runtime](https://github.com/microsoft/onnxruntime) provide local speech recognition.
+- [Google DeepMind Gemma 4](https://huggingface.co/google/gemma-4-E2B-it) and [llama.cpp](https://github.com/ggml-org/llama.cpp) provide the live audio and image model and native runtime.
 - [Qwen2.5-VL](https://github.com/QwenLM/Qwen2.5-VL) provides vision and language inference through Ollama.
 
 OpenDive uses the [MIT license](LICENSE). Each external runtime and model has its own license. This repository contains no driver binaries or model weights. See the [architecture](docs/ARCHITECTURE.md).

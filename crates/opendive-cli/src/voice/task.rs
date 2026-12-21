@@ -49,6 +49,14 @@ async fn observe(
     pill::show("Reading screen", "", 90);
     let answer = async {
         if let Some(video) = video {
+            if video.is_native() {
+                let buttons = desktop.has_buttons(window)?;
+                if !buttons {
+                    return video.infer(format!("Use the LAST frame only. {question} No clickable buttons remain. If the goal is met reply finished followed by the visible text copied exactly from the current screen. Otherwise reply blocked and the reason.")).await;
+                }
+                let guidance = "The active window has clickable buttons. A button label is NOT a result. If a button is the next step, respond click followed by its exact visible label. Do not finish until the goal is satisfied.";
+                return video.infer(format!("{question} Output ONE command only. Allowed forms: click LABEL, open APP, switch to APP, type TEXT, scroll down, scroll up, go back, new tab, finished RESULT, blocked REASON. Use the most recent image only. {guidance}")).await;
+            }
             for _ in 0..3 {
                 let frame = video.fresh(std::time::Instant::now()).await?;
                 let scene = video.scene();
@@ -71,6 +79,21 @@ async fn observe(
                 let p=pointer()?;
                 ensure!((p.x-origin.x).abs().max((p.y-origin.y).abs()) < limit,"You moved the mouse");
             }
+        }
+    }
+}
+
+async fn observe_answer(
+    video: &super::live::Video,
+    window: VoiceWindow,
+    prompt: String,
+) -> Result<String> {
+    let inference = video.infer(prompt);
+    tokio::pin!(inference);
+    loop {
+        tokio::select! {
+            reply=&mut inference=>{guard(window)?;return reply},
+            _=sleep(Duration::from_millis(25))=>guard(window)?
         }
     }
 }
@@ -197,6 +220,9 @@ pub(super) async fn run(
     for step in steps {
         match step {
             Plan::Question(question) => {
+                if let Some(v) = active_video.as_ref().filter(|v| v.is_native()) {
+                    return v.infer(question).await.map(Some);
+                }
                 return observe(vision, cfg, desktop, window, &question, None)
                     .await
                     .map(Some);
@@ -217,9 +243,26 @@ pub(super) async fn run(
                     let reply =
                         observe(vision, cfg, desktop, window, &prompt, Some(&mut video)).await?;
                     let reply = reply.trim().trim_matches('"').trim_end_matches('.');
+                    #[cfg(test)]
+                    eprintln!("Proposal: {reply}");
                     let lower = reply.to_ascii_lowercase();
                     if lower.starts_with("finished ") {
                         ensure!(last.is_some(), "No task action verified");
+                        if video.is_native() {
+                            // Verify the outcome independently from the action grammar.
+                            let query = format!(
+                                "Read the latest screen. User goal: {goal}. Give the actual visible answer in plain text. Copy any displayed result exactly, including its value. No command or placeholder."
+                            );
+                            let answer = observe_answer(&video, window, query).await?;
+                            ensure!(
+                                !matches!(
+                                    answer.trim().to_ascii_lowercase().as_str(),
+                                    "" | "result" | "finished result" | "finished"
+                                ),
+                                "Could not verify a visible result"
+                            );
+                            return Ok(Some(answer));
+                        }
                         return Ok(Some(reply[9..].trim().to_owned()));
                     }
                     if lower.starts_with("blocked ") {

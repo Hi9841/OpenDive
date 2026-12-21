@@ -1,4 +1,6 @@
-//! A single-slot video stream. A slow consumer skips frames, never queues them.
+//! The native path evaluates each frame with its audio interval. The optional
+//! Ollama compatibility path retains one latest image.
+use super::omni;
 use super::{ParakeetTDT, Plan, Samples, transcribe};
 use anyhow::{Context, Result, bail, ensure};
 use opendive_core::{
@@ -14,8 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 pub(super) struct Video {
+    native: Option<(omni::Requests, omni::Tap)>,
     rx: watch::Receiver<Option<(Instant, Arc<EncodedFrame>)>>,
     worker: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -24,6 +28,29 @@ pub(super) struct Video {
 }
 impl Video {
     pub fn start(cfg: &AppConfig) -> Result<Self> {
+        Self::spawn(cfg, None)
+    }
+    pub fn is_native(&self) -> bool {
+        self.native.is_some()
+    }
+    pub async fn infer(&self, prompt: String) -> Result<String> {
+        let (requests, _) = self.native.as_ref().context("No native session")?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        requests
+            .send((prompt, tx, Instant::now()))
+            .map_err(|_| anyhow::anyhow!("Live encoder stopped"))?;
+        tokio::time::timeout(Duration::from_secs(45), rx)
+            .await
+            .context("Live decoder stalled")?
+            .context("Live encoder stopped")?
+    }
+    fn spawn(cfg: &AppConfig, engine: Option<(&omni::Engine, omni::Tap)>) -> Result<Self> {
+        let (native, mut session) = if let Some((engine, tap)) = engine {
+            let (commands, session) = engine.session();
+            (Some((commands, tap.clone())), Some((session, tap)))
+        } else {
+            (None, None)
+        };
         let (tx, rx) = watch::channel(None);
         let cfg = cfg.clone();
         let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -45,11 +72,55 @@ impl Video {
                     PrivacyShield::from_config(&cfg.privacy),
                     ZdrAuditLedger::new(),
                 );
+                // Bounded FIFO applies backpressure to the producer. Never replace
+                // an unevaluated frame, even while the decoder generates a reply.
+                let (send, receive) =
+                    std::sync::mpsc::sync_channel::<(EncodedFrame, Zeroizing<Vec<f32>>, Instant)>(
+                        8,
+                    );
+                let encoder = session.take().map(|(mut session, tap)| {
+                    let count = counter.clone();
+                    let done = halt.clone();
+                    let decoder = std::thread::spawn(move || {
+                        while let Ok((frame, pcm, captured)) = receive.recv() {
+                            if done.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Err(e) = session.feed(&frame, &pcm, captured) {
+                                eprintln!("Multimodal inference: {e}");
+                                break;
+                            }
+                            count.fetch_add(1, Ordering::Release);
+                        }
+                    });
+                    (tap, decoder)
+                });
                 while !halt.load(Ordering::Acquire) && !tx.is_closed() {
+                    let pcm = if let Some((tap, _)) = &encoder {
+                        match tap.take() {
+                            Ok(Some(data)) => Some(data),
+                            Ok(None) => {
+                                std::thread::sleep(Duration::from_millis(8));
+                                continue;
+                            }
+                            Err(e) => {
+                                eprintln!("Live audio: {e}");
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let start = Instant::now();
                     let Ok(frame) = pipeline.capture_and_encode(&mut camera, true) else {
                         break;
                     };
+                    if let Some(pcm) = pcm {
+                        if send.send((frame, pcm, start)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     counter.fetch_add(1, Ordering::Relaxed);
                     if frame.changed_ratio > 0.2 {
                         changes.fetch_add(1, Ordering::Release);
@@ -59,8 +130,13 @@ impl Video {
                     }
                     std::thread::sleep(Duration::from_millis(100).saturating_sub(start.elapsed()));
                 }
+                drop(send);
+                if let Some((_, decoder)) = encoder {
+                    let _ = decoder.join();
+                }
             })?;
         Ok(Self {
+            native,
             rx,
             frames,
             scene,
@@ -155,6 +231,9 @@ pub(super) async fn interrupt(
 impl Drop for Video {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some((_, tap)) = &self.native {
+            tap.close();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -166,12 +245,38 @@ impl Drop for Video {
 #[derive(Default)]
 pub(super) struct Turn {
     pub video: Option<Video>,
-    previous: Vec<Plan>,
-    committed: Vec<Plan>,
+    pub engine: Option<omni::Engine>,
+    pub allow_actions: bool,
+    pub tap: omni::Tap,
+    pub(super) previous: Vec<Plan>,
+    pub(super) committed: Vec<Plan>,
     pub first_commit: Option<(usize, usize)>,
     pub scanned: usize,
 }
 impl Turn {
+    pub fn reset(&mut self) {
+        self.video = None;
+        self.previous.clear();
+        self.committed.clear();
+        self.first_commit = None;
+        self.scanned = 0;
+    }
+    pub fn begin(&mut self, cfg: &AppConfig, pcm: &[f32], audio: &Samples) -> Result<()> {
+        if self.video.is_some() || self.engine.is_none() {
+            return Ok(());
+        }
+        {
+            let q = audio.lock().unwrap();
+            self.tap.begin(pcm);
+            self.tap.append(&q);
+        }
+        self.video = Some(Video::spawn(
+            cfg,
+            self.engine.as_ref().map(|e| (e, self.tap.clone())),
+        )?);
+        crate::pill::listening();
+        Ok(())
+    }
     pub fn update(
         &mut self,
         text: &str,
@@ -210,6 +315,9 @@ impl Turn {
             return Ok(());
         }
         if self.video.is_none() {
+            if self.engine.is_some() {
+                return Ok(());
+            }
             self.video = Some(Video::start(cfg)?);
         }
         let frames = self.video.as_ref().unwrap().frames.load(Ordering::Relaxed);

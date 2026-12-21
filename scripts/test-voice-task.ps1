@@ -1,6 +1,7 @@
-param([switch]$Live)
+param([switch]$Live, [string]$VisionModel = "gemma-4-e2b-live")
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot\setup-voice.ps1"
+$env:OPENDIVE_VISION_MODEL = $VisionModel
 $env:CUA_DRIVER_PATH = (Resolve-Path 'target\cua-0.82.1\cua-driver.exe').Path
 $env:VOICE_PCM = "$PWD\target\task-test.pcm"
 $env:VOICE_EXPECTED = Get-Random -InputObject @('FALCON','ORBIT','PENGUIN','WILLOW')

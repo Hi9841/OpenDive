@@ -3,15 +3,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'target'
 New-Item -ItemType Directory -Force $target | Out-Null
-function Get-OpenDiveAsset($url, $path, $sha) {
-    if (!(Test-Path -LiteralPath $path)) {
-        Write-Host "Downloading $(Split-Path -Leaf $path)"
-        curl.exe -fLsS --retry 2 $url -o "$path.part"
-        if ($LASTEXITCODE) { throw "Download failed for $url" }
-        if ((Get-FileHash -LiteralPath "$path.part").Hash -ne $sha) { throw "Checksum mismatch for $path" }
-        Move-Item -LiteralPath "$path.part" -Destination $path
-    } elseif ((Get-FileHash -LiteralPath $path).Hash -ne $sha) { throw "Checksum mismatch for $path" }
-}
+. "$PSScriptRoot\assets.ps1"
 $revision = '12905fe4f1766394867ef901b8ef4673a1f4fe2b'
 if (!$Model) {
     $Model = "$HOME\.cache\huggingface\hub\models--istupakov--parakeet-tdt-0.6b-v3-onnx\snapshots\$revision"
