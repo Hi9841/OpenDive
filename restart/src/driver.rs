@@ -100,12 +100,12 @@ impl Mcp {
         Ok(r)
     }
 }
-/// Window identity captured at speech onset. Never retarget a pending command.
+/// An exact top-level window and its owning process.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceWindow {
-    pid: u32,
-    hwnd: usize,
+    pub pid: u32,
+    pub hwnd: usize,
 }
 
 #[cfg(windows)]
@@ -128,18 +128,7 @@ impl VoiceWindow {
 }
 
 impl Mcp {
-    pub fn open_app(&mut self, requested: &str, switch_only: bool, execute: bool) -> Result<()> {
-        let name = match requested {
-            "chrome" | "google chrome" | "chrome browser" | "google chrome browser" => {
-                "google chrome"
-            }
-            "edge" => "microsoft edge",
-            "calculator" | "calc" => "windows calculator",
-            "notepad" => "windows notepad",
-            "explorer" | "files" => "file explorer",
-            "vs code" => "visual studio code",
-            other => other,
-        };
+    pub fn open_app(&mut self, name: &str, execute: bool) -> Result<Option<VoiceWindow>> {
         let rpc = self;
         let result = rpc.call("list_apps", json!({}))?;
         let apps = result["structuredContent"]["apps"]
@@ -148,7 +137,7 @@ impl Mcp {
         let matches = |app: &&Value| {
             app["name"]
                 .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name) || n.eq_ignore_ascii_case(requested))
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
         };
         let mut installed = apps
             .iter()
@@ -169,6 +158,10 @@ impl Mcp {
             .and_then(|s| std::path::Path::new(s).file_name()?.to_str());
         let running = apps.iter().filter(|a| a["running"] == true).find(|a| {
             matches(a)
+                || a["name"].as_str().is_some_and(|n| {
+                    n.strip_suffix(".exe")
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                })
                 || a["name"]
                     .as_str()
                     .zip(exe)
@@ -200,13 +193,9 @@ impl Mcp {
         } else {
             None
         };
-        ensure!(
-            existing.is_some() || pid.is_some() || !switch_only,
-            "App is not running"
-        );
         ensure!(pid.is_some() || path.is_some(), "No matching installed app");
         if !execute {
-            return Ok(());
+            return Ok(None);
         }
         crate::check_stop()?;
         let (pid, mut hwnd) = if let Some(found) = existing {
@@ -251,8 +240,15 @@ impl Mcp {
             pid: pid as u32,
             hwnd: hwnd as usize,
         };
+        rpc.focus(target)?;
+        Ok(Some(target))
+    }
+
+    pub fn focus(&mut self, target: VoiceWindow) -> Result<()> {
+        let VoiceWindow { pid, hwnd } = target;
+        crate::check_stop()?;
         if VoiceWindow::current().ok() != Some(target) {
-            rpc.call("bring_to_front", json!({"pid":pid,"window_id":hwnd}))?;
+            self.call("bring_to_front", json!({"pid":pid,"window_id":hwnd}))?;
         }
         for _ in 0..30 {
             if VoiceWindow::current().ok() == Some(target) {

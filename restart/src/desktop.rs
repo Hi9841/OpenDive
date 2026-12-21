@@ -19,6 +19,7 @@ pub struct Frame {
     pub width: i32,
     pub height: i32,
     window: HWND,
+    binding: freefall_client_core::privacy::TargetBinding,
     rect: RECT,
 }
 fn bounds() -> Result<(HWND, RECT)> {
@@ -43,6 +44,13 @@ fn bounds() -> Result<(HWND, RECT)> {
 impl Frame {
     pub fn capture() -> Result<Self> {
         let (window, rect) = bounds()?;
+        use freefall_windows::win::probe;
+        let pid = probe::pid_of(probe::hwnd(window as isize));
+        let binding = freefall_client_core::privacy::TargetBinding {
+            pid,
+            start_time: probe::start_time(pid)
+                .ok_or_else(|| anyhow::anyhow!("Cannot identify target process"))?,
+        };
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let width = w.min(1280);
         let height = (h * width / w).max(1);
@@ -78,7 +86,9 @@ impl Frame {
             ensure!(copied != 0 && rows == height, "Screen capture failed");
         }
         let rgb: Vec<_> = pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[2], p[1], p[0]])
             .collect();
         let mut jpeg = Vec::new();
@@ -93,20 +103,39 @@ impl Frame {
             width,
             height,
             window,
+            binding,
             rect,
         };
         frame.check()?;
         Ok(frame)
     }
+    pub fn fullscreen(&self) -> bool {
+        unsafe {
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            let mut r = zeroed();
+            if GetWindowRect(self.window, &mut r) == 0
+                || GetMonitorInfoW(
+                    MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST),
+                    &mut info,
+                ) == 0
+            {
+                return false;
+            }
+            let m = info.rcMonitor;
+            (r.left, r.top, r.right, r.bottom) == (m.left, m.top, m.right, m.bottom)
+        }
+    }
+    pub fn same_bounds(&self) -> bool {
+        bounds().is_ok_and(|(hwnd, r)| {
+            let f = self.rect;
+            hwnd == self.window
+                && (r.left, r.top, r.right, r.bottom) == (f.left, f.top, f.right, f.bottom)
+        })
+    }
     pub fn check(&self) -> Result<()> {
         crate::check_stop()?;
-        let (hwnd, r) = bounds()?;
-        let f = self.rect;
-        ensure!(
-            hwnd == self.window
-                && (r.left, r.top, r.right, r.bottom) == (f.left, f.top, f.right, f.bottom),
-            "Foreground window changed"
-        );
+        ensure!(self.same_bounds(), "Foreground window changed");
         Ok(())
     }
     pub fn run(&self, line: &str, driver: &mut Mcp, visible: bool, execute: bool) -> Result<bool> {
@@ -167,11 +196,11 @@ impl Frame {
                 }
                 return Ok(true);
             }
-            "open" => Line::Open {
-                target: text.to_lowercase(),
-            },
             "press" => {
                 let keys: Vec<String> = serde_json::from_value(cmd.args["keys"].clone())?;
+                if keys.iter().any(|key| key.eq_ignore_ascii_case("f8")) {
+                    return Err(crate::control::ReservedKey.into());
+                }
                 ensure!(
                     keys.iter()
                         .any(|k| !matches!(k.as_str(), "cmd" | "control" | "option" | "shift")),
@@ -216,15 +245,12 @@ impl Frame {
         if let Some(v) = &verdict {
             ensure!(v.action != Action::Deny, "Blocked: {}", v.reason)
         }
-        let approval = rules.needs_risk_check(&gate, &[])
+        let view_key = matches!(&action,Line::Press{keys} if keys.len()==1 && keys[0].eq_ignore_ascii_case("f11"));
+        let approval = (rules.needs_risk_check(&gate, &[]) && !view_key)
             || verdict.is_some_and(|v| v.action == Action::Confirm)
             || matches!(
                 action,
-                Line::Open { .. }
-                    | Line::Drag { .. }
-                    | Line::Type { .. }
-                    | Line::Click { .. }
-                    | Line::Double { .. }
+                Line::Drag { .. } | Line::Type { .. } | Line::Click { .. } | Line::Double { .. }
             );
         let events = plan(&action, &map).map_err(anyhow::Error::msg)?;
         let target = action.point().map(|(x, y)| position(x, y)).transpose()?;
@@ -241,31 +267,9 @@ impl Frame {
             return Ok(true);
         }
         if approval {
-            println!("F8 approves this action. Esc cancels.");
-            let start = Instant::now();
-            let mut armed = false;
-            loop {
-                self.check()?;
-                ensure!(
-                    start.elapsed() < Duration::from_secs(20),
-                    "Approval expired"
-                );
-                if !held(VK_F8) {
-                    armed = true
-                } else if armed {
-                    break;
-                }
-                sleep(Duration::from_millis(15));
-            }
+            self.approve(line)?;
         }
         self.check()?;
-        if let Line::Open { target } = action {
-            driver.open_app(&target, false, true)?;
-            if visible {
-                driver.indicate()?;
-            }
-            return Ok(false);
-        }
         for (x, y) in target.into_iter().chain(end) {
             ensure!(
                 unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } == self.window,
@@ -274,12 +278,108 @@ impl Frame {
         }
         let mut input = WinInput::default();
         input
-            .post(&events, Mode::Drive, None)
+            .post(&events, Mode::Drive, Some(self.binding))
             .map_err(anyhow::Error::msg)?;
         if visible && let Some((x, y)) = end {
             driver.point(x, y)?;
         }
         sleep(Duration::from_millis(250));
         Ok(false)
+    }
+}
+
+// Local consent is independent of the model. This window never activates,
+// and is destroyed before the next capture or input dispatch.
+struct Approval(HWND);
+const APPROVAL_ID: i32 = 0x4f44;
+impl Drop for Approval {
+    fn drop(&mut self) {
+        unsafe {
+            UnregisterHotKey(self.0, APPROVAL_ID);
+            DestroyWindow(self.0);
+        }
+    }
+}
+impl Approval {
+    fn show(line: &str) -> Result<Self> {
+        let text = format!("OpenDive    |    F8 to approve    |    Esc to cancel\n{line}");
+        let label: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        ensure!(!line.contains(char::is_control), "Invalid action label");
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.min(720);
+        let height = (70 + ((label.len() / 55) as i32) * 22).min(500);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows_sys::core::w!("STATIC"),
+                label.as_ptr(),
+                WS_POPUP | WS_BORDER | 0x0001 | 0x0080,
+                (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+                24,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        ensure!(!hwnd.is_null(), "Cannot display approval");
+        let notice = Approval(hwnd);
+        unsafe {
+            ensure!(
+                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0,
+                "Cannot exclude confirmation from capture"
+            );
+            ensure!(
+                RegisterHotKey(hwnd, APPROVAL_ID, MOD_NOREPEAT, VK_F8 as u32) != 0,
+                "F8 is in use by another application"
+            );
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+            ensure!(IsWindowVisible(hwnd) != 0, "Cannot show confirmation");
+        }
+        Ok(notice)
+    }
+}
+impl Frame {
+    pub fn approve(&self, line: &str) -> Result<()> {
+        self.check()?;
+        let notice = Approval::show(line)?;
+        let hwnd = notice.0;
+        let start = Instant::now();
+        loop {
+            self.check()?;
+            ensure!(
+                start.elapsed() < Duration::from_secs(20),
+                "Approval expired"
+            );
+            let mut msg: MSG = unsafe { zeroed() };
+            while unsafe { PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) } != 0 {
+                if msg.message == WM_HOTKEY && msg.wParam == APPROVAL_ID as usize && held(VK_F8) {
+                    self.check()?;
+                    return Ok(());
+                }
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            sleep(Duration::from_millis(8));
+        }
+    }
+}
+#[cfg(test)]
+pub fn verify_notice() {
+    unsafe {
+        let front = GetForegroundWindow();
+        let notice = Approval::show("click 50 40").unwrap();
+        let hwnd = notice.0;
+        assert_ne!(IsWindowVisible(hwnd), 0);
+        assert_eq!(GetForegroundWindow(), front);
+        let mut affinity = 0;
+        assert_ne!(GetWindowDisplayAffinity(hwnd, &mut affinity), 0);
+        assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE);
+        drop(notice);
+        assert_eq!(IsWindow(hwnd), 0);
     }
 }

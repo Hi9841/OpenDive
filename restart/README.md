@@ -18,7 +18,7 @@ The [Codex ACP adapter](https://github.com/baldaworks/codex-acp) opens ChatGPT s
 
 If the browser does not open, run `.\login.ps1 -DeviceCode` from this directory in your own terminal with the Codex CLI installed. Follow the displayed instructions and keep the code private. Both sign-in paths check access by opening an ACP session and listing available models.
 
-The check command sends a generated red square to the selected model. It uses your subscription and does not capture the desktop.
+The check command sends a synthetic window list and a generated red square to the selected model. It uses your subscription and does not capture the desktop.
 
 Test [Trit](https://github.com/Hi9841/trit) with [Parakeet Unified English Q8](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) locally. Set `$env:OPENDIVE_REDUX=1` before launching to use the smaller [Redux model](https://huggingface.co/moondream/parakeet-redux). Say "OpenDive, open Google Chrome" and pause. Use `--cpu` to disable GPU selection.
 
@@ -29,27 +29,31 @@ Test [Trit](https://github.com/Hi9841/trit) with [Parakeet Unified English Q8](h
 
 ## Plan and act
 
-Exact app launches use the local Windows app catalog. **Screen tasks send your request and a JPEG of the foreground window to ChatGPT**, including anything covering that window on the primary display. Keep sensitive content off screen. Audio stays local. Even a dry run consumes subscription usage.
-
-```powershell
-.\target\release\opendive.exe run --model gpt-6-luna --reasoning auto
-.\target\release\opendive.exe run --wake "Dive" --execute --steps 3
-```
-
-Run the voice assistant from this directory.
+From this directory, start voice control with the following command.
 
 ```powershell
 .\target\release\opendive.exe run --execute
 ```
 
-Say "OpenDive, open Google Chrome" or "OpenDive, switch to Notepad". OpenDive prints what it heard and acts on exact app matches without F8. It listens for the wake word again after each task. Hold Esc to exit. Use `--hide-pointer` to disable the Cua arrow.
+Say the wake word followed by your request. You can name an app even when another window is in front. OpenDive returns to the wake word after each task. Hold Esc to exit. Use `--wake "Dive"` to change the name or `--hide-pointer` to hide the Cua arrow.
 
-Say "OpenDive, make Google Chrome full screen" to focus Chrome and request full screen. OpenDive checks the window bounds before and after F11. If a phrase sounds similar but the target is ambiguous, it asks for spoken confirmation. This operation stays local.
+**Every task uses ChatGPT.** Speech recognition runs locally. OpenDive sends the transcript and a list of running app names with temporary window numbers. The list omits window titles, paths and recognized console hosts. The planner can focus a listed window, request an app by its installed name or ask for clarification. Once the target is active, OpenDive sends images of its visible screen area, including other content covering it. Keep sensitive content off that display. The primary display is supported.
 
-For a screen task, focus the target window before speaking. Freefall checks each command. Navigation and scrolling can run automatically. Clicks, dragging, typing and other actions flagged for review require F8. Esc cancels. Manual input interrupts the current plan. During voice-driven screen tasks, say "stop", "cancel" or "pause" to stop pending actions. The controller checks speech while waiting for ACP responses and before dispatch. An action already sent to Windows may finish.
+Omit `--execute` for a preview. A preview stops before switching windows or launching an app. Both modes use subscription quota.
 
-The default model is `gpt-6-luna`. Automatic effort tries `minimal` and then `low`. The planner has a ten-command budget and can stream up to four independent keyboard commands per image. A pointer or app change needs a fresh image. Images are up to 1280 pixels wide. This Windows build does not yet port the full Freefall UI, the task queue, drawing tools, all accessibility commands or continuous video.
+```powershell
+.\target\release\opendive.exe run --goal "Show me the search button in my browser"
+.\target\release\opendive.exe run --model gpt-6-luna --reasoning auto --execute
+```
+
+The default model is `gpt-6-luna`. Automatic effort tries `minimal` and then `low`. The planner can stream up to four keyboard commands per image. The default budget is ten commands after target selection. Switching apps or changing the window bounds requires a new image. Moving the mouse or typing can interrupt a task. During voice tasks, say "stop", "cancel" or "pause" to stop pending actions. Input already sent to Windows may finish.
+
+**Only you can approve actions.** The initial app selection, navigation, scrolling and unmodified F11 can run automatically. Some apps use F11 for other purposes. Clicks, drags, typing and shortcuts flagged for review require F8 in a separate notice. Esc cancels. The notice expires after 20 seconds. The planner cannot issue F8, including in a key combination. OpenDive blocks a proposed approval key and gives the planner one retry.
+
+This Windows build supports the Freefall input commands listed above and uses fresh images between action batches. It does not implement continuous video, the full Freefall UI, drawing tools or all accessibility commands.
 
 ## Checks
 
-Run `.\test-voice.ps1` with Chrome installed. It synthesizes a voice command, focuses Chrome, verifies the Cua cursor and tests Tab in a temporary Windows form. The default suite runs locally. Set `$env:OPENDIVE_TEST_ACP=1` to have the Tab test request its command from the signed-in model with a synthetic image. This uses subscription quota.
+Run `.\test-voice.ps1` with Chrome installed. It checks synthesized speech, Chrome focus, the Cua cursor, keyboard input, window targeting, resizing, and rejection of a simulated F8 proposal. The default tests run locally.
+
+Set `$env:OPENDIVE_TEST_ACP=1` and run `.\test-routing.ps1` to test the signed-in model with synthetic window metadata and an image. This uses subscription quota. The test only allows the expected key in its disposable target window.

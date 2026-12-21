@@ -39,16 +39,6 @@ pub fn load(cpu: bool) -> Result<trit::Trit> {
     );
     Ok(model)
 }
-pub fn listen(model: &trit::Trit, wake: &str) -> Result<String> {
-    record(model, wake, false)
-}
-pub fn confirm(model: &trit::Trit) -> Result<bool> {
-    let answer = record(model, "", true)?;
-    Ok(matches!(
-        answer.to_ascii_lowercase().as_str(),
-        "yes" | "yes please" | "confirm" | "correct"
-    ))
-}
 fn microphone() -> Result<(cpal::Stream, mpsc::Receiver<Vec<f32>>, usize)> {
     let mic = cpal::default_host()
         .default_input_device()
@@ -83,23 +73,15 @@ fn microphone() -> Result<(cpal::Stream, mpsc::Receiver<Vec<f32>>, usize)> {
     stream.play()?;
     Ok((stream, rx, cfg.sample_rate.0 as usize))
 }
-fn record(model: &trit::Trit, wake: &str, confirm: bool) -> Result<String> {
+pub fn listen(model: &trit::Trit, wake: &str) -> Result<String> {
     let (_stream, rx, rate) = microphone()?;
     let mut audio = Vec::new();
     let mut quiet = 0;
     let mut active = false;
-    let mut awake = confirm;
-    let start = Instant::now();
-    if confirm {
-        println!("Say yes or no.")
-    } else {
-        eprintln!("Say {wake} and your request. Esc cancels.");
-    }
+    let mut awake = false;
+    eprintln!("Say {wake} and your request. Esc cancels.");
     loop {
         crate::check_stop()?;
-        if confirm && !active && start.elapsed() > Duration::from_secs(15) {
-            return Ok(String::new());
-        }
         let data = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(v) => v,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -123,9 +105,6 @@ fn record(model: &trit::Trit, wake: &str, confirm: bool) -> Result<String> {
             audio.clear();
             quiet = 0;
             if let Some(goal) = authorized(&words, wake, awake) {
-                if confirm {
-                    return Ok(goal.into());
-                }
                 if goal.is_empty() {
                     awake = true;
                     eprintln!("Listening");

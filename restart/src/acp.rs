@@ -188,18 +188,47 @@ impl Acp {
         &mut self,
         text: String,
         image: String,
-        mut accept: impl FnMut(&str) -> Result<()>,
+        accept: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
-        let mut buffer = String::new();
-        let result=self.call("session/prompt",json!({"sessionId":self.session,"prompt":[{"type":"text","text":text},{"type":"image","mimeType":"image/jpeg","data":image}]}),|part|{
-            buffer.push_str(part);
-            ensure!(buffer.len()<4096,"Oversized command");
-            while let Some(end)=buffer.find('\n'){
-                let line=buffer.drain(..=end).collect::<String>();
-                if !line.trim().is_empty(){accept(line.trim())?}
-            }
+        self.stream(text, Some(image), accept)
+    }
+
+    pub fn route(&mut self, text: String) -> Result<String> {
+        let mut result = None;
+        self.stream(text, None, |line| {
+            ensure!(result.is_none(), "Expected one window selection");
+            result = Some(line.to_owned());
             Ok(())
         })?;
+        result.context("Planner did not choose a window")
+    }
+
+    fn stream(
+        &mut self,
+        text: String,
+        image: Option<String>,
+        mut accept: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let mut blocks = vec![json!({"type":"text","text":text})];
+        if let Some(data) = image {
+            blocks.push(json!({"type":"image","mimeType":"image/jpeg","data":data}));
+        }
+        let mut buffer = String::new();
+        let result = self.call(
+            "session/prompt",
+            json!({"sessionId":self.session,"prompt":blocks}),
+            |part| {
+                buffer.push_str(part);
+                ensure!(buffer.len() < 4096, "Oversized command");
+                while let Some(end) = buffer.find('\n') {
+                    let line = buffer.drain(..=end).collect::<String>();
+                    if !line.trim().is_empty() {
+                        accept(line.trim())?
+                    }
+                }
+                Ok(())
+            },
+        )?;
         ensure!(result["stopReason"] == "end_turn", "ACP interrupted");
         if !buffer.trim().is_empty() {
             accept(buffer.trim())?
@@ -313,4 +342,27 @@ fn streamed_plan() {
             .prompt("goal".into(), "jpeg".into(), |_| Ok(()))
             .is_err()
     );
+}
+#[cfg(test)]
+impl Acp {
+    // Feed actual ACP events through the same streaming decoder as a live run.
+    pub fn fixture(lines: &[&str]) -> Self {
+        let process = Command::new("more.com")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (tx, replies) = mpsc::sync_channel(32);
+        for (index, line) in lines.iter().enumerate() {
+            tx.send(json!({"method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("{line}\n")}}}}).to_string()).unwrap();
+            tx.send(json!({"id":index+1,"result":{"stopReason":"end_turn"}}).to_string())
+                .unwrap();
+        }
+        Self {
+            process,
+            replies,
+            seq: 0,
+            session: "test".into(),
+        }
+    }
 }
