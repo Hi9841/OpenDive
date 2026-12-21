@@ -216,6 +216,10 @@ fn main() -> Result<()> {
                                 refresh = true;
                                 return Ok(());
                             }
+                            if goal.to_ascii_lowercase().contains("chrome") && line.to_ascii_lowercase().contains("f11"){
+                                frame.check()?;
+                                control::chrome_target(unsafe{windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()})?;
+                            }
                             complete = frame.run(line, &mut driver, !hide_pointer, execute)?;
                             last = Some(line.to_owned());
                             count += 1;

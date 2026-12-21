@@ -50,8 +50,19 @@ pub enum Browser {
 pub fn browser_request(text: &str) -> Option<Browser> {
     let words = text.to_ascii_lowercase().replace(['.', ',', '!', '?'], " ");
     let phrase = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let phrase = phrase.strip_prefix("please ").unwrap_or(&phrase);
+    let mut phrase = phrase.as_str();
+    for prefix in [
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "please ",
+    ] {
+        phrase = phrase.strip_prefix(prefix).unwrap_or(phrase);
+    }
     let phrase = phrase.strip_suffix(" please").unwrap_or(phrase);
+    let phrase = phrase.strip_suffix(" mode").unwrap_or(phrase);
     let (clear, rest) = if let Some(rest) = phrase
         .strip_prefix("full screen ")
         .or_else(|| phrase.strip_prefix("fullscreen "))
@@ -63,6 +74,10 @@ pub fn browser_request(text: &str) -> Option<Browser> {
         .strip_suffix(" full screen")
         .or_else(|| phrase.strip_suffix(" fullscreen"))
     {
+        let app = app
+            .strip_suffix(" into")
+            .or_else(|| app.strip_suffix(" in"))
+            .unwrap_or(app);
         (
             true,
             app.strip_prefix("make ")
@@ -81,6 +96,23 @@ pub fn browser_request(text: &str) -> Option<Browser> {
     }
 }
 
+pub fn chrome_target(
+    window: windows_sys::Win32::Foundation::HWND,
+) -> Result<freefall_client_core::privacy::TargetBinding> {
+    use anyhow::Context;
+    use freefall_windows::win::probe;
+    let pid = probe::pid_of(probe::hwnd(window as isize));
+    let start_time = probe::start_time(pid).context("Chrome window closed")?;
+    let path = probe::image_path(pid).context("Cannot verify Chrome process")?;
+    ensure!(
+        std::path::Path::new(&path)
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("chrome.exe")),
+        "Chrome is not in focus. F11 was not sent."
+    );
+    Ok(freefall_client_core::privacy::TargetBinding { pid, start_time })
+}
+
 pub fn fullscreen(driver: &mut crate::driver::Mcp, visible: bool, execute: bool) -> Result<()> {
     use freefall_client_core::{backend::Input, plan::PlannedEvent, protocol::Mode};
     use freefall_windows::win::input::WinInput;
@@ -92,6 +124,7 @@ pub fn fullscreen(driver: &mut crate::driver::Mcp, visible: bool, execute: bool)
     }
     let window = unsafe { GetForegroundWindow() };
     ensure!(!window.is_null(), "Cannot find Chrome");
+    let binding = chrome_target(window)?;
     let fullscreen = || -> Result<bool> {
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
@@ -121,7 +154,7 @@ pub fn fullscreen(driver: &mut crate::driver::Mcp, visible: bool, execute: bool)
             PlannedEvent::KeyUp { key: "f11".into() },
         ];
         WinInput::default()
-            .post(&keys, Mode::Drive, None)
+            .post(&keys, Mode::Drive, Some(binding))
             .map_err(anyhow::Error::msg)?;
         for _ in 0..60 {
             crate::check_stop()?;
@@ -150,5 +183,22 @@ fn uncertain_speech_needs_an_answer() {
         browser_request("Make Google Chrome fullscreen"),
         Some(Browser::Fullscreen)
     );
-    assert_eq!(browser_request("Do not full screen my Chrome"), None);
+    for phrase in [
+        "can you full screen my Chrome",
+        "Could you please put my Chrome in full screen mode?",
+        "Would you make Google Chrome fullscreen please?",
+    ] {
+        assert_eq!(
+            browser_request(phrase),
+            Some(Browser::Fullscreen),
+            "{phrase}"
+        );
+    }
+    for phrase in [
+        "Do not full screen my Chrome",
+        "Can you not full screen my Chrome",
+        "Can you exit full screen in Chrome",
+    ] {
+        assert_eq!(browser_request(phrase), None);
+    }
 }
