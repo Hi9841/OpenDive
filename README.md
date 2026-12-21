@@ -6,7 +6,7 @@ OpenSkydive is an experimental Windows desktop assistant. Hold Right Ctrl to spe
 
 ## Build on Windows x64
 
-Install Rust with the MSVC toolchain, Visual Studio C++ Build Tools, LLVM with libclang, and CMake. Run these commands in PowerShell at the repository root.
+Install Rust with the MSVC toolchain, and Visual Studio C++ Build Tools. Run these commands in PowerShell at the repository root.
 
 ```powershell
 .\scripts\setup-cua.ps1
@@ -18,7 +18,7 @@ The setup script checks the release archive against its SHA-256 digest. It insta
 
 ## Use your voice
 
-Run one of these commands from the repository root. The launcher uses a cached copy of [Whisper Tiny](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny.bin) or downloads 78 MB and checks its SHA-256 digest.
+Run one of these commands from the repository root. The launcher checks for a local copy of [Parakeet TDT v3 0.6B INT8](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx). It downloads missing model files (about 667 MB) and ONNX Runtime for Windows x64. It checks SHA-256 digests before use.
 
 ```powershell
 .\scripts\voice.ps1
@@ -26,7 +26,7 @@ Run one of these commands from the repository root. The launcher uses a cached c
 .\scripts\voice.ps1 -HandsFree -Execute
 ```
 
-Start in preview mode. Hold Right Ctrl, speak in English and release the key. Press Esc to exit. With **-HandsFree**, the microphone stays active between commands. Start each command with "Skydive", then pause. The app discards commands that exceed 15 seconds.
+Start in preview mode. Hold Right Ctrl, speak in English and release the key. Press Esc to exit. With **-HandsFree**, the microphone stays active between commands. Say "Skydive" and wait for the Listening banner. Start your command within eight seconds. You can also say "Skydive, scroll down" in one phrase. Say "cancel" to dismiss the banner. The app discards commands that exceed 15 seconds.
 
 | Say | With -Execute |
 | --- | --- |
@@ -40,18 +40,18 @@ Voice commands use the window that had focus when speech started. A focus change
 
 **Test on harmless windows first.** Speech recognition can mishear a command. The wake phrase does not identify the speaker. Named controls can have side effects. Use preview mode for sensitive apps.
 
-Navigation, undo and named clicks need no vision model. Other phrases can start a screen question. For those, start the model below. Use -Model to select another whisper.cpp model file.
+Navigation, undo and named clicks need no vision model. Other phrases can start a screen question. For those, start the model below. Use -Model to select a local Parakeet INT8 directory with the encoder, joint decoder, vocabulary and config.
 
 ### Measure a voice command
 
 Run this test on an unlocked Windows desktop. Keep the test window in front. It has a Settings button that changes the window title on each click.
 
 ```powershell
-.\scripts\benchmark-voice.ps1 -Model .\target\ggml-tiny.bin
-.\scripts\benchmark-voice.ps1 -Model .\target\ggml-tiny.bin -HandsFree
+.\scripts\benchmark-voice.ps1
+.\scripts\benchmark-voice.ps1 -HandsFree
 ```
 
-If the launcher used the Hugging Face cache, pass that model path instead. The test uses a synthetic speech clip. It measures transcription, command selection, accessibility lookup, click dispatch and the title check. It excludes model startup, microphone capture and pause detection. The first run warms the model. The next five runs measure repeated commands.
+The test uses a synthetic speech clip. It measures transcription, command selection, accessibility lookup, click dispatch and the title check. It excludes model startup, microphone capture and pause detection. The first run warms the model. The next five runs measure repeated commands.
 
 ## Start the local vision model
 
@@ -80,7 +80,7 @@ Run cargo test --workspace after the Cua setup script. Desktop tests need an unl
 
 - [Cua and its contributors](https://github.com/trycua/cua) maintain Cua Driver.
 - [Nosedive by stepupgaming](https://github.com/stepupgaming/nosedive) inspired the push-to-talk controls and short voice commands.
-- [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [whisper-rs](https://codeberg.org/tazz4843/whisper-rs) and OpenAI Whisper provide local speech recognition.
+- [NVIDIA Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), [istupakov's ONNX export](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx), [parakeet-rs](https://github.com/altunenes/parakeet-rs) and [ONNX Runtime](https://github.com/microsoft/onnxruntime) provide local speech recognition.
 - [Qwen2.5-VL](https://github.com/QwenLM/Qwen2.5-VL) provides vision and language inference through Ollama.
 
 OpenSkydive uses the [MIT license](LICENSE). Each external runtime and model has its own license. This repository contains no driver binaries or model weights. See the [architecture](docs/ARCHITECTURE.md).

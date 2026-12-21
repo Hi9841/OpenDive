@@ -69,8 +69,8 @@ enum Commands {
     /// Hold Right Ctrl to speak locally. Press Esc to exit.
     #[cfg(windows)]
     Voice {
-        #[arg(long, env="WHISPER_MODEL")]
-        whisper_model: String,
+        #[arg(long, env="PARAKEET_MODEL")]
+        parakeet_model: String,
         /// Listen for commands prefixed with "Skydive" until Esc
         #[arg(long)]
         hands_free: bool,
@@ -188,7 +188,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         #[cfg(windows)]
-        Commands::Voice {whisper_model,execute,hands_free} => voice::listen(cfg,whisper_model,execute,hands_free).await,
+        Commands::Voice {parakeet_model,execute,hands_free} => voice::listen(cfg,parakeet_model,execute,hands_free).await,
         Commands::Run {
             task,
             mode,

@@ -1,6 +1,6 @@
-param([string]$Model = $env:WHISPER_MODEL, [switch]$HandsFree)
+param([string]$Model = $env:PARAKEET_MODEL, [switch]$HandsFree)
 $ErrorActionPreference = "Stop"
-$env:WHISPER_MODEL = (Resolve-Path $Model).Path
+& "$PSScriptRoot\setup-voice.ps1" -Model $Model
 $env:VOICE_PCM = "$PWD\target\voice-click.pcm"
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer

@@ -4,6 +4,7 @@ use openskydive_core::{
     Action, AppConfig, ExecutionMode,
     cua::{CuaDesktop, VoiceWindow},
 };
+use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use std::{
     sync::{
         Arc, Mutex,
@@ -11,9 +12,6 @@ use std::{
     },
     thread::sleep,
     time::{Duration, Instant},
-};
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_RCONTROL};
 use zeroize::Zeroizing;
@@ -24,6 +22,7 @@ fn held(k: u16) -> bool {
 
 #[derive(Debug, PartialEq, Clone)]
 enum Plan {
+    Wake,
     Scroll(i32),
     History(bool),
     Click(String),
@@ -38,16 +37,20 @@ impl Plan {
             .trim_end_matches(['.', '!', '?'])
             .to_ascii_lowercase();
         let mut cmd = lower.as_str();
-        if free {
-            let Some(rest) = cmd
-                .strip_prefix("skydive ")
-                .or_else(|| cmd.strip_prefix("skydive, "))
-                .or_else(|| cmd.strip_prefix("sky dive "))
-                .or_else(|| cmd.strip_prefix("sky dive, "))
-            else {
-                return Self::Ignore;
-            };
-            cmd = rest.trim();
+        let prefix = ["skydive", "sky dive", "skyedive", "sky-dive"]
+            .iter()
+            .find_map(|word| {
+                cmd.strip_prefix(word).filter(|tail| {
+                    tail.is_empty() || tail.starts_with([' ', ',', '.', '!', '?', ':'])
+                })
+            });
+        if let Some(rest) = prefix {
+            cmd = rest.trim_start_matches([' ', ',', '.', '!', '?', ':']);
+            if cmd.is_empty() {
+                return Self::Wake;
+            }
+        } else if free {
+            return Self::Ignore;
         }
         match cmd {
             "scroll down" => Self::Scroll(-480),
@@ -108,20 +111,48 @@ impl Plan {
     }
 }
 
-fn decode(state: &mut WhisperState, samples: &[f32], free: bool) -> Result<Plan> {
-    if samples.len() < 3200 {
+fn load_model(dir: &str) -> Result<ParakeetTDT> {
+    let path = std::path::Path::new(dir);
+    for stem in ["encoder-model", "decoder_joint-model"] {
+        ensure!(
+            path.join(format!("{stem}.int8.onnx")).is_file()
+                && !path.join(format!("{stem}.onnx")).exists(),
+            "Expected Parakeet INT8 files in {dir}"
+        );
+    }
+    ensure!(
+        !path.join("encoder.onnx").exists(),
+        "Use a dedicated INT8 model directory"
+    );
+    let dll = std::env::var_os("ORT_DYLIB_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .unwrap_or_default()
+                .ancestors()
+                .map(|dir| dir.join("ort/onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll"))
+                .find(|p| p.is_file())
+                .unwrap_or_default()
+        });
+    ensure!(
+        dll.is_file(),
+        "Run scripts/voice.ps1 to install ONNX Runtime"
+    );
+    let env = parakeet_rs::ort::init_from(dll)?.build()?;
+    let cfg = ExecutionConfig::new()
+        .with_environment(env)
+        .with_intra_threads(6);
+    Ok(ParakeetTDT::from_pretrained(path, Some(cfg))?)
+}
+
+fn decode(state: &mut ParakeetTDT, samples: &[f32], free: bool) -> Result<Plan> {
+    if samples.len() < 2400 {
         return Ok(Plan::Ignore);
     }
-    let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    p.set_language(Some("en"));
-    p.set_no_context(true);
-    p.set_single_segment(true);
-    p.set_n_threads(8);
-    p.set_print_progress(false);
-    p.set_print_realtime(false);
-    p.set_print_timestamps(false);
-    state.full(p, samples)?;
-    let text = Zeroizing::new(state.as_iter().map(|s| s.to_string()).collect::<String>());
+    let result = state.transcribe_samples(samples.to_vec(), 16000, 1, None)?;
+    let text = Zeroizing::new(result.text);
+    #[cfg(test)]
+    println!("Fixture transcript: {}", text.as_str());
     Ok(Plan::parse(&text, free))
 }
 
@@ -151,10 +182,63 @@ impl Speech {
     }
 }
 
+// Keep the active app focused while the user speaks a second phrase.
+struct WakeNotice(windows_sys::Win32::Foundation::HWND);
+impl WakeNotice {
+    fn show() -> Self {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let label: Vec<u16> = "Skydive   |   Listening for a command...\0"
+            .encode_utf16()
+            .collect();
+        println!("Skydive heard. Listening for 8 seconds. Say a command or cancel.");
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                windows_sys::core::w!("STATIC"),
+                label.as_ptr(),
+                WS_POPUP | WS_BORDER | 1 | 0x200,
+                (GetSystemMetrics(SM_CXSCREEN) - 360) / 2,
+                36,
+                360,
+                46,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            Self(hwnd)
+        }
+    }
+    fn pump(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        if self.0.is_null() {
+            return;
+        }
+        unsafe {
+            let mut msg = std::mem::zeroed();
+            while PeekMessageW(&mut msg, self.0, 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+impl Drop for WakeNotice {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
 fn listen_once<T: cpal::SizedSample + cpal::Sample>(
     mic: &cpal::Device,
     config: &cpal::StreamConfig,
-    state: &mut WhisperState,
+    state: &mut ParakeetTDT,
     free: bool,
 ) -> Result<Option<(VoiceWindow, Plan)>>
 where
@@ -195,6 +279,8 @@ where
     let mut target = None;
     let mut draft = None;
     let mut released = false;
+    let mut awake: Option<(Instant, WakeNotice)> = None;
+    let mut last_audio = Instant::now();
     loop {
         if held(VK_ESCAPE) {
             return Ok(None);
@@ -204,14 +290,32 @@ where
             stream.pause()?;
             released = true
         }
-        speech.samples.extend(audio.lock().unwrap().drain(..));
+        if let Some((since, notice)) = &awake {
+            notice.pump();
+            if speech.last == 0 && since.elapsed() >= Duration::from_secs(8) {
+                println!("Listening timed out. Say Skydive again.");
+                return Ok(target.map(|w| (w, Plan::Ignore)));
+            }
+        }
+        {
+            let mut batch = audio.lock().unwrap();
+            if !batch.is_empty() {
+                last_audio = Instant::now()
+            }
+            ensure!(
+                released || last_audio.elapsed() < Duration::from_secs(3),
+                "No microphone samples. Check the Windows input device and permissions."
+            );
+            speech.samples.extend(batch.drain(..));
+        }
         speech.scan();
         if free && speech.last == 0 && speech.scanned >= 6400 {
             drop(speech.samples.drain(..3200));
             speech.scanned -= 3200;
         }
         if speech.last != 0 && target.is_none() {
-            target = Some(VoiceWindow::current()?)
+            target = Some(VoiceWindow::current()?);
+            println!("Speech detected.")
         }
         if speech.samples.len() >= 240000 {
             eprintln!("Command exceeded 15 seconds. Discarded.");
@@ -221,7 +325,7 @@ where
             return Ok(target.map(|w| (w, Plan::Ignore)));
         }
         let finished = if free {
-            speech.last > 0 && speech.quiet_ms() >= 360
+            speech.last > 0 && speech.quiet_ms() >= 280
         } else {
             released
         };
@@ -229,7 +333,11 @@ where
             && (finished || speech.quiet_ms() >= 70)
             && !matches!(draft,Some((end,_)) if end==speech.last)
         {
-            let plan = decode(state, &speech.samples[speech.onset..], free)?;
+            let plan = decode(
+                state,
+                &speech.samples[speech.onset..],
+                free && awake.is_none(),
+            )?;
             draft = Some((speech.last, plan));
             // New audio may contain a correction. Drain it before any dispatch.
             if !released {
@@ -237,17 +345,26 @@ where
             }
         }
         if finished {
-            return Ok(target.map(|w| (w, draft.map(|(_, plan)| plan).unwrap_or(Plan::Ignore))));
+            let plan = draft.take().map(|(_, plan)| plan).unwrap_or(Plan::Ignore);
+            if plan == Plan::Wake && free {
+                speech = Speech::default();
+                awake = Some((Instant::now(), WakeNotice::show()));
+                continue;
+            }
+            if plan == Plan::Ignore && free && awake.is_none() {
+                println!("No command accepted. Say Skydive, then pause.");
+            }
+            return Ok(target.map(|w| (w, plan)));
         }
         sleep(Duration::from_millis(6));
     }
 }
 pub async fn listen(mut cfg: AppConfig, model: String, execute: bool, free: bool) -> Result<()> {
-    let ctx = WhisperContext::new_with_params(&model, WhisperContextParameters::default())?;
-    let mut state = ctx.create_state()?;
+    let mut state = load_model(&model)?;
     let mic = cpal::default_host()
         .default_input_device()
         .context("No default microphone")?;
+    println!("Parakeet v3 INT8 | Microphone: {}", mic.name()?);
     let format = mic.default_input_config()?;
     let config = format.config();
     ensure!(
@@ -261,7 +378,7 @@ pub async fn listen(mut cfg: AppConfig, model: String, execute: bool, free: bool
     println!(
         "{} Esc exits. Execute: {execute}",
         if free {
-            "Hands-free mic active. Say Skydive before each command."
+            "Hands-free mic active. Say Skydive, wait for Listening, then speak."
         } else {
             "Hold Right Ctrl to talk."
         }
@@ -287,6 +404,10 @@ pub async fn listen(mut cfg: AppConfig, model: String, execute: bool, free: bool
         };
         if held(VK_ESCAPE) {
             return Ok(());
+        }
+        if plan == Plan::Wake {
+            println!("Hold Right Ctrl and say your command.");
+            continue;
         }
         if plan == Plan::Ignore {
             continue;
@@ -328,6 +449,10 @@ pub async fn listen(mut cfg: AppConfig, model: String, execute: bool, free: bool
 
 #[test]
 fn voice_rules() {
+    for word in ["Skydive.", "Sky dive!", "Skyedive", "Sky-dive,"] {
+        assert_eq!(Plan::parse(word, true), Plan::Wake);
+    }
+    assert_eq!(Plan::parse("skydiver", true), Plan::Ignore);
     assert_eq!(
         Plan::parse("Skydive, scroll down.", true),
         Plan::Scroll(-480)
@@ -359,14 +484,9 @@ fn speech_after_pause_invalidates_draft() {
     assert_eq!(speech.quiet_ms(), 0);
 }
 #[test]
-#[ignore = "Requires WHISPER_MODEL and 16 kHz mono signed VOICE_PCM"]
+#[ignore = "Requires PARAKEET_MODEL and 16 kHz mono signed VOICE_PCM"]
 fn speech_fixture() {
-    let ctx = WhisperContext::new_with_params(
-        &std::env::var("WHISPER_MODEL").unwrap(),
-        WhisperContextParameters::default(),
-    )
-    .unwrap();
-    let mut state = ctx.create_state().unwrap();
+    let mut state = load_model(&std::env::var("PARAKEET_MODEL").unwrap()).unwrap();
     let bytes = std::fs::read(std::env::var("VOICE_PCM").unwrap()).unwrap();
     let samples: Vec<_> = bytes
         .chunks_exact(2)
@@ -390,12 +510,7 @@ fn speech_fixture() {
 #[ignore = "Run only through scripts/benchmark-voice.ps1 with its isolated test window"]
 fn voice_click_fixture() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
-    let ctx = WhisperContext::new_with_params(
-        &std::env::var("WHISPER_MODEL").unwrap(),
-        WhisperContextParameters::default(),
-    )
-    .unwrap();
-    let mut state = ctx.create_state().unwrap();
+    let mut state = load_model(&std::env::var("PARAKEET_MODEL").unwrap()).unwrap();
     let desktop = CuaDesktop::new().unwrap();
     let hwnd = std::env::var("VOICE_HWND")
         .unwrap()
@@ -437,4 +552,43 @@ fn voice_click_fixture() {
             start.elapsed().as_millis()
         );
     }
+}
+#[test]
+#[ignore = "Requires PARAKEET_MODEL and two local 16 kHz PCM fixtures"]
+fn standalone_wake_fixture() {
+    let mut model = load_model(&std::env::var("PARAKEET_MODEL").unwrap()).unwrap();
+    let audio = |file: &str| {
+        std::fs::read(file)
+            .unwrap()
+            .chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0)
+            .collect::<Vec<_>>()
+    };
+    // Use the same onset and first speculative pause as the live listener.
+    let clip = |file: &str| {
+        let mut speech = Speech::default();
+        speech.samples.extend(audio(file));
+        speech.samples.extend([0.; 6400]);
+        speech.scan();
+        assert!(speech.last > 0);
+        speech.samples[speech.onset..speech.last + 1120].to_vec()
+    };
+    let wake = clip(&std::env::var("WAKE_PCM").unwrap());
+    let command = clip(&std::env::var("VOICE_PCM").unwrap());
+    assert_eq!(decode(&mut model, &wake, true).unwrap(), Plan::Wake);
+    let previous = VoiceWindow::current().unwrap();
+    let notice = WakeNotice::show();
+    notice.pump();
+    assert_ne!(notice.0 as usize, 0);
+    assert_ne!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(notice.0) },
+        0
+    );
+    assert_eq!(VoiceWindow::current().unwrap(), previous);
+    assert_eq!(
+        decode(&mut model, &command, false).unwrap(),
+        Plan::Scroll(-480)
+    );
+    drop(notice);
+    assert_eq!(decode(&mut model, &command, true).unwrap(), Plan::Ignore);
 }
