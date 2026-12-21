@@ -1,9 +1,9 @@
 [workspace]
 members = [
-    "crates/openskydive-core",
-    "crates/openskydive-cli",
-    "crates/openskydive-server",
-    "crates/openskydive-guard",
+    "crates/opendive-core",
+    "crates/opendive-cli",
+    "crates/opendive-server",
+    "crates/opendive-guard",
 ]
 resolver = "2"
 

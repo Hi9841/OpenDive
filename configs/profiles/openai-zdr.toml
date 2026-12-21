@@ -1,5 +1,5 @@
 # OpenAI-Compatible ZDR Cloud Endpoint Profile
-# Set OPENSKYDIVE_API_KEY in environment before running.
+# Set OPENDIVE_API_KEY in environment before running.
 
 [general]
 profile_name = "openai-zdr"

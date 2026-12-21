@@ -1,10 +1,12 @@
-param([switch]$Execute, [switch]$HandsFree, [string]$Model = $env:PARAKEET_MODEL)
+param([string]$WakeWord = $env:OPENDIVE_WAKE_WORD, [string]$ReplayPcm, [switch]$Execute, [switch]$HandsFree, [string]$Model = $env:PARAKEET_MODEL)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'target\release\openskydive.exe'
-if (!(Test-Path -LiteralPath $exe)) { throw 'Build OpenSkydive in release mode first.' }
+$exe = Join-Path $root 'target\release\opendive.exe'
+if (!(Test-Path -LiteralPath $exe)) { throw 'Build OpenDive in release mode first.' }
 & "$PSScriptRoot\setup-voice.ps1" -Model $Model
 $flags = @('voice','--parakeet-model',$env:PARAKEET_MODEL)
+if ($WakeWord) { $flags += @("--wake-word", $WakeWord) }
+if ($ReplayPcm) { $flags += @("--replay-pcm", $ReplayPcm) }
 if ($Execute) { $flags += '--execute' }
 if ($HandsFree) { $flags += '--hands-free' }
 & $exe @flags

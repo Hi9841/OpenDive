@@ -1582,7 +1582,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openskydive-cli"
+name = "opendive-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1590,8 +1590,8 @@ dependencies = [
  "clap",
  "cpal",
  "futures-util",
- "openskydive-core",
- "openskydive-server",
+ "opendive-core",
+ "opendive-server",
  "parakeet-rs",
  "reqwest",
  "serde",
@@ -1605,7 +1605,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openskydive-core"
+name = "opendive-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1631,7 +1631,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openskydive-guard"
+name = "opendive-guard"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1639,7 +1639,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openskydive-server"
+name = "opendive-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",

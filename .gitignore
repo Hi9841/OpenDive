@@ -6,7 +6,9 @@
 *.log
 .DS_Store
 Thumbs.db
+opendive.local.toml
 openskydive.local.toml
+*.onnx
 .env
 .env.*
 *.pem

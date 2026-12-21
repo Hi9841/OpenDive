@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'target'
 New-Item -ItemType Directory -Force $target | Out-Null
-function Get-SkydiveAsset($url, $path, $sha) {
+function Get-OpenDiveAsset($url, $path, $sha) {
     if (!(Test-Path -LiteralPath $path)) {
         Write-Host "Downloading $(Split-Path -Leaf $path)"
         curl.exe -fLsS --retry 2 $url -o "$path.part"
@@ -26,13 +26,13 @@ if (!$Model) {
         New-Item -ItemType Directory -Force $Model | Out-Null
     }
     foreach ($file in $files.Keys) {
-        Get-SkydiveAsset "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/$revision/$file" "$Model\$file" $files[$file]
+        Get-OpenDiveAsset "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/$revision/$file" "$Model\$file" $files[$file]
     }
 }
 $env:PARAKEET_MODEL = (Resolve-Path -LiteralPath $Model).Path
 $ort = "$target\ort\onnxruntime-win-x64-1.31.1\lib\onnxruntime.dll"
 if (!(Test-Path -LiteralPath $ort)) {
-    Get-SkydiveAsset 'https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-win-x64-1.31.1.zip' "$target\ort.zip" '5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c'
+    Get-OpenDiveAsset 'https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-win-x64-1.31.1.zip' "$target\ort.zip" '5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c'
     Expand-Archive "$target\ort.zip" "$target\ort"
 }
 if ((Get-FileHash $ort).Hash -ne 'CB2FA518B18356617F6F9F460C012501DA2819EC7E5C1D80BD8F5DE20492DB0C') { throw 'Unexpected ONNX Runtime DLL' }

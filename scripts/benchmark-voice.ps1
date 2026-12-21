@@ -1,6 +1,8 @@
 param([string]$Model = $env:PARAKEET_MODEL, [switch]$HandsFree)
 $ErrorActionPreference = "Stop"
 & "$PSScriptRoot\setup-voice.ps1" -Model $Model
+$driver = Join-Path (Split-Path -Parent $PSScriptRoot) "target\cua-0.82.1\cua-driver.exe"
+if (!$env:CUA_DRIVER_PATH -and (Test-Path -LiteralPath $driver)) { $env:CUA_DRIVER_PATH = $driver }
 $env:VOICE_PCM = "$PWD\target\voice-click.pcm"
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
@@ -17,7 +19,7 @@ if ($HandsFree) {
 [IO.File]::WriteAllBytes($env:VOICE_PCM,$stream.ToArray())
 $s.Dispose()
 $stream.Dispose()
-cargo test --release -p openskydive-cli --bin openskydive --no-run
+cargo test --release -p opendive-cli --bin opendive --no-run
 if ($LASTEXITCODE) {throw "Build failed"}
 $code=@"
 Add-Type -AssemblyName System.Windows.Forms
@@ -37,6 +39,6 @@ try {
     $p.Refresh()
     $env:VOICE_HWND=$p.MainWindowHandle.ToInt64().ToString()
     if ($env:VOICE_HWND -eq '0') {throw "Fixture did not start"}
-    cargo test --release -p openskydive-cli --bin openskydive voice_click_fixture -- --ignored --nocapture
+    cargo test --release -p opendive-cli --bin opendive voice_click_fixture -- --ignored --nocapture
     if ($LASTEXITCODE) {throw "Click benchmark failed"}
 } finally {if(!$p.HasExited){$p.Kill()}}

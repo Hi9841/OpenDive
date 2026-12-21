@@ -1,6 +1,6 @@
 # Local RTX 4090 GPU Profile (Rust Binary WS -> Rust Proxy -> Local CUDA VLM)
 # Start local runtime: ollama serve (with qwen2.5vl:7b)
-# Start Rust proxy   : openskydive-server --engine upstream_proxy --upstream http://127.0.0.1:11434
+# Start Rust proxy   : opendive-server --engine upstream_proxy --upstream http://127.0.0.1:11434
 
 [general]
 profile_name = "local-rtx4090"

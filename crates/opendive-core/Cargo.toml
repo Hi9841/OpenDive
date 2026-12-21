@@ -1,0 +1,41 @@
+[package]
+build = false
+name = "opendive-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core zero-data-retention capture, privacy redaction, compact action protocol, Cua Driver input, and streaming inference engine for OpenDive."
+
+[dependencies]
+png = "0.17"
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+fast_image_resize.workspace = true
+futures-util.workspace = true
+jpeg-encoder.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
