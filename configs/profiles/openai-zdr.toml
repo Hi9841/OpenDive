@@ -1,0 +1,38 @@
+# OpenAI-Compatible ZDR Cloud Endpoint Profile
+# Set OPENSKYDIVE_API_KEY in environment before running.
+
+[general]
+profile_name = "openai-zdr"
+mode = "execute"
+hud_bind = "127.0.0.1:47821"
+max_steps = 40
+show_cursor_overlay = true
+
+[capture]
+target_width = 1280
+target_height = 720
+jpeg_quality = 75
+tile_size = 32
+change_threshold = 0.002
+poll_interval_ms = 10
+settle_timeout_ms = 120
+settle_stable_ms = 25
+enable_roi_crop = true
+capture_cursor = true
+
+[privacy]
+zero_data_retention = true
+require_server_zdr_attestation = false
+zeroize_memory = true
+forbid_disk_writes = true
+
+[inference]
+backend = "openai_compat"
+http_endpoint = "https://api.openai.com/v1/chat/completions"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+use_compact_sap = true
+max_tokens = 200
+temperature = 0.0
+request_timeout_ms = 15000
+vision_detail = "auto"

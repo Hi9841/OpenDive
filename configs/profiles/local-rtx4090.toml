@@ -1,0 +1,45 @@
+# Local RTX 4090 GPU Profile (Rust Binary WS -> Rust Proxy -> Local CUDA VLM)
+# Start local runtime: ollama serve (with qwen2.5vl:7b)
+# Start Rust proxy   : openskydive-server --engine upstream_proxy --upstream http://127.0.0.1:11434
+
+[general]
+profile_name = "local-rtx4090"
+mode = "guide"
+hud_bind = "127.0.0.1:47821"
+max_steps = 12
+show_cursor_overlay = true
+
+[capture]
+target_width = 1024
+target_height = 576
+jpeg_quality = 78
+tile_size = 32
+change_threshold = 0.002
+poll_interval_ms = 10
+settle_timeout_ms = 120
+settle_stable_ms = 25
+enable_roi_crop = false
+capture_cursor = true
+
+[privacy]
+zero_data_retention = true
+require_server_zdr_attestation = true
+zeroize_memory = true
+forbid_disk_writes = true
+
+[inference]
+backend = "binary_ws"
+endpoint = "ws://127.0.0.1:8787/ws/v1/stream"
+http_endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+model = "qwen2.5vl:7b"
+max_context_frames = 3
+use_compact_sap = true
+max_tokens = 220
+temperature = 0.0
+request_timeout_ms = 60000
+vision_detail = "auto"
+
+[safety]
+human_mouse_interrupt_px = 18
+double_esc_window_ms = 450
+max_batch_actions = 6

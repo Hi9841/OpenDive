@@ -1,0 +1,32 @@
+# Guide-Only Profile: never touches mouse/keyboard; emits live visual hints & HUD steps only.
+
+[general]
+profile_name = "guide-only"
+mode = "guide"
+hud_bind = "127.0.0.1:47821"
+max_steps = 40
+
+[capture]
+target_width = 1280
+target_height = 720
+jpeg_quality = 72
+tile_size = 32
+change_threshold = 0.002
+poll_interval_ms = 20
+settle_timeout_ms = 250
+settle_stable_ms = 45
+enable_roi_crop = true
+
+[privacy]
+zero_data_retention = true
+require_server_zdr_attestation = true
+zeroize_memory = true
+forbid_disk_writes = true
+
+[inference]
+backend = "binary_ws"
+endpoint = "ws://127.0.0.1:8787/ws/v1/stream"
+model = "qwen2.5vl:7b"
+use_compact_sap = true
+max_tokens = 64
+temperature = 0.0

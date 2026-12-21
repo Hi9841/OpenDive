@@ -1,0 +1,17 @@
+/target
+**/__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.log
+.DS_Store
+Thumbs.db
+openskydive.local.toml
+.env
+.env.*
+*.pem
+*.key
+*.pcm
+*.gguf
+*.bin
+*.mp4
