@@ -86,7 +86,7 @@ pub fn listen(model: &trit::Trit, wake: &str) -> Result<String> {
             audio.drain(..audio.len() - rate / 4);
         }
         ensure!(audio.len() < rate * 90, "Speech exceeded 90 seconds");
-        if active && quiet > rate * 3 / 5 {
+        if active && quiet > rate * 9 / 10 {
             let pcm = trit::resample(&audio, rate as u32).map_err(anyhow::Error::msg)?;
             let words = model.transcribe(&pcm);
             active = false;
@@ -107,7 +107,7 @@ pub fn listen(model: &trit::Trit, wake: &str) -> Result<String> {
         }
     }
 }
-fn authorized<'a>(words: &'a str, wake: &str, awake: bool) -> Option<&'a str> {
+pub(super) fn authorized<'a>(words: &'a str, wake: &str, awake: bool) -> Option<&'a str> {
     let text = words.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
     if awake {
         return Some(text);

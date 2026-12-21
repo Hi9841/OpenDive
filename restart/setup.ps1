@@ -10,6 +10,7 @@ function Install-Asset($path,$url,$hash,$local) {
     if ((Get-FileHash "$path.partial").Hash -ne $hash) {throw "Checksum mismatch for $path"}
     Move-Item -LiteralPath "$path.partial" -Destination $path -Force
 }
+& "$PSScriptRoot\..\scripts\setup-cua.ps1"
 $dir="$env:LOCALAPPDATA\OpenDive\parakeet-redux"
 New-Item -ItemType Directory -Force $dir,"$PSScriptRoot\target\bridge" |Out-Null
 $files=@{

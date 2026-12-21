@@ -1,6 +1,6 @@
 # OpenDive for Windows
 
-This Rust workspace ports a subset of [Freefall's line commands](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/commands.py) and its separation of planning, approval and execution. Credit goes to the Freefall contributors. See [their MIT license](third-party/Freefall-LICENSE). OpenDive reuses its Windows pointer overlay.
+This Rust workspace ports a subset of [Freefall's line commands](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/commands.py) and its separation of planning, approval and execution. Credit goes to the Freefall contributors. See [their MIT license](third-party/Freefall-LICENSE). OpenDive uses [Cua Driver 0.82.1](https://github.com/trycua/cua) for its agent cursor, app catalog, launch and focus. Windows SendInput delivers the approved mouse and keyboard input.
 
 ## Start
 
@@ -29,17 +29,25 @@ Test [Trit](https://github.com/Hi9841/trit) with [Parakeet Redux](https://huggin
 
 ## Plan and act
 
-**Run sends your transcript and a JPEG of the foreground window to ChatGPT**, including anything covering that window on the primary display. Keep sensitive content off screen. Audio stays local. Even a dry run consumes subscription usage.
+Exact app launches use the local Windows app catalog. **Screen tasks send your request and a JPEG of the foreground window to ChatGPT**, including anything covering that window on the primary display. Keep sensitive content off screen. Audio stays local. Even a dry run consumes subscription usage.
 
 ```powershell
 .\target\release\opendive.exe run --model gpt-6-luna --reasoning auto
 .\target\release\opendive.exe run --wake "Dive" --execute --steps 3
 ```
 
-Switch to the target window before speaking. The microphone closes after one request. You can also use `--goal "Read the heading"` and switch windows within three seconds. By default OpenDive prints the first proposed action and stops. With `--execute`, review the console and press F8 in the target window for each action. Hold Esc to cancel. Use `--hide-pointer` to hide the target arrow.
+Run the voice assistant from this directory.
 
-The default model is `gpt-6-luna`. Automatic effort chooses `minimal` first and `low` second. A missing model or unsupported explicit effort stops the run. The default limit is four planner turns. Each sends one image up to 1280 pixels wide. The client parses streamed text as each line completes and permits one command per image. It stops on focus changes, including after launching another app. It supports clicks, vertical scrolling, typing, four keys, opening Chrome and text answers. Continuous voice interruption and a separate decision model are outside this build.
+```powershell
+.\target\release\opendive.exe run --execute
+```
+
+Say "OpenDive, open Google Chrome" or "OpenDive, switch to Notepad". OpenDive prints what it heard and acts on exact app matches without F8. It listens for the wake word again after each task. Hold Esc to exit. Use `--hide-pointer` to disable the Cua arrow.
+
+For a screen task, focus the target window before speaking. The planner can propose clicks, double-clicks, right-clicks, scrolling, pointing, motion, typing, keyboard shortcuts and app launches. Review the proposal in the console and press F8 in the target window to approve it. An approved launch can continue on the new app. Unexpected focus changes stop the task. Omit `--execute` for a preview. Use `--goal "Read the heading"` for a single typed request with a three-second window switch delay.
+
+The default model is `gpt-6-luna`. Automatic effort chooses `minimal` first and `low` second. A missing model or unsupported explicit effort stops the run. The default limit is ten planner turns. Each sends one image up to 1280 pixels wide. OpenDive parses streamed text as each line completes and permits one command per image. The microphone pauses during execution.
 
 ## Checks
 
-Run `cargo test --release -- --include-ignored` with a visible Windows desktop. The capture test validates commands locally without injecting input. The ACP test uses simulated replies. Use `probe` to check the installed adapter and `models` to check account access.
+Run `.\test-voice.ps1` on a visible Windows desktop with Chrome installed. It synthesizes a wake phrase and command, transcribes the WAV with Trit, focuses Chrome and checks the Cua cursor window. It also runs command validation and simulated ACP tests. Use `check` to verify live model access with a generated image.

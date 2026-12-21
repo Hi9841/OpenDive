@@ -1,4 +1,4 @@
-use crate::overlay::CursorOverlay;
+use crate::driver::Mcp;
 use anyhow::{Result, bail, ensure};
 use std::{
     mem::zeroed,
@@ -109,15 +109,24 @@ impl Frame {
         );
         Ok(())
     }
-    pub fn run(&self, line: &str, pointer: &CursorOverlay, execute: bool) -> Result<bool> {
+    pub fn run(&self, line: &str, driver: &mut Mcp, visible: bool, execute: bool) -> Result<bool> {
         self.check()?;
         let mut inputs = Vec::new();
         let mut target = None;
+        let mut app = None;
+        let mut preview = false;
         if let Some(s) = line.strip_prefix("done ") {
             println!("{}", serde_json::from_str::<String>(s)?);
             return Ok(true);
         }
-        if let Some(s) = line.strip_prefix("type ") {
+        if let Some(s) = line.strip_prefix("open ") {
+            let name = serde_json::from_str::<String>(s)?.to_lowercase();
+            ensure!(
+                !name.is_empty() && name.len() < 128 && !name.contains(char::is_control),
+                "Invalid application name"
+            );
+            app = Some(name)
+        } else if let Some(s) = line.strip_prefix("type ") {
             let text = serde_json::from_str::<String>(s)?;
             ensure!(
                 !text.is_empty() && text.len() <= 2000 && !text.contains(char::is_control),
@@ -129,7 +138,8 @@ impl Frame {
         } else {
             let parts: Vec<_> = line.split_whitespace().collect();
             match parts.as_slice() {
-                ["click", x, y] | ["scroll", x, y, "0", _] => {
+                ["click" | "double" | "right" | "point" | "move", x, y]
+                | ["scroll", x, y, "0", _] => {
                     let (x, y) = (x.parse::<i32>()?, y.parse::<i32>()?);
                     ensure!(
                         (0..self.width).contains(&x) && (0..self.height).contains(&y),
@@ -140,9 +150,19 @@ impl Frame {
                         r.left + x * (r.right - r.left) / self.width,
                         r.top + y * (r.bottom - r.top) / self.height,
                     ));
-                    if parts[0] == "click" {
-                        for flag in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
-                            inputs.push(mouse(flag, 0))
+                    if parts[0] == "point" {
+                        preview = true
+                    } else if parts[0] == "move" {
+                    } else if parts[0] != "scroll" {
+                        let flags = if parts[0] == "right" {
+                            [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]
+                        } else {
+                            [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]
+                        };
+                        for _ in 0..if parts[0] == "double" { 2 } else { 1 } {
+                            for flag in flags {
+                                inputs.push(mouse(flag, 0))
+                            }
                         }
                     } else {
                         let delta = parts[4].parse::<i32>()?;
@@ -150,28 +170,16 @@ impl Frame {
                         inputs.push(mouse(MOUSEEVENTF_WHEEL, delta * 120))
                     }
                 }
-                ["press", key] => keys(
-                    &mut inputs,
-                    match *key {
-                        "return" => VK_RETURN,
-                        "tab" => VK_TAB,
-                        "backspace" => VK_BACK,
-                        "escape" => VK_ESCAPE,
-                        _ => bail!("Unsupported key"),
-                    },
-                    0,
-                    0,
-                ),
-                ["open", "\"Chrome\""] => {}
+                ["press", key] => chord(&mut inputs, key)?,
                 _ => bail!("Unsupported planner output"),
             }
         }
         println!("Proposed {line}");
-        if !execute {
-            return Ok(true);
+        if visible && let Some((x, y)) = target {
+            driver.point(x, y)?;
         }
-        if let Some((x, y)) = target {
-            pointer.move_to(x, y)
+        if !execute || preview {
+            return Ok(true);
         }
         println!("F8 to approve this action. Esc cancels.");
         let start = Instant::now();
@@ -203,14 +211,15 @@ impl Frame {
                 );
                 ensure!(SetCursorPos(x, y) != 0, "Pointer move failed");
             }
-            pointer.pulse_click(x, y, false);
         }
         self.check()?;
-        if inputs.is_empty() {
-            std::process::Command::new("explorer.exe")
-                .arg("chrome.exe")
-                .spawn()?;
-        } else {
+        if let Some(name) = app {
+            driver.open_app(&name, false, true)?;
+            if visible {
+                driver.indicate()?;
+            }
+            return Ok(false);
+        } else if !inputs.is_empty() {
             ensure!(
                 unsafe {
                     SendInput(
@@ -223,7 +232,7 @@ impl Frame {
             );
         }
         sleep(Duration::from_millis(350));
-        pointer.hide();
+
         Ok(false)
     }
 }
@@ -243,4 +252,67 @@ fn keys(out: &mut Vec<INPUT>, key: u16, scan: u16, flags: u32) {
         i.Anonymous.ki.dwFlags = flags | extra;
         out.push(i)
     }
+}
+
+fn chord(out: &mut Vec<INPUT>, spec: &str) -> Result<()> {
+    let spec = spec.to_ascii_lowercase();
+    let mut parts = spec.split('+').collect::<Vec<_>>();
+    let key = match parts.pop().unwrap() {
+        "enter" | "return" => VK_RETURN,
+        "tab" => VK_TAB,
+        "backspace" => VK_BACK,
+        "escape" | "esc" => VK_ESCAPE,
+        "space" => VK_SPACE,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageup" => VK_PRIOR,
+        "pagedown" => VK_NEXT,
+        "delete" => VK_DELETE,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+            k.as_bytes()[0].to_ascii_uppercase() as u16
+        }
+        k if k.starts_with('f') && k[1..].parse::<u16>().is_ok_and(|n| (1..=12).contains(&n)) => {
+            VK_F1 + k[1..].parse::<u16>()? - 1
+        }
+        _ => bail!("Unsupported key"),
+    };
+    ensure!(parts.len() <= 3, "Too many modifiers");
+    let mut releases = Vec::new();
+    for part in parts {
+        let modifier = match part {
+            "ctrl" | "control" => VK_CONTROL,
+            "shift" => VK_SHIFT,
+            "alt" => VK_MENU,
+            _ => bail!("Invalid modifier"),
+        };
+        keys(out, modifier, 0, 0);
+        releases.push(out.pop().unwrap());
+    }
+    keys(
+        out,
+        key,
+        0,
+        if matches!(
+            key,
+            VK_LEFT
+                | VK_RIGHT
+                | VK_UP
+                | VK_DOWN
+                | VK_HOME
+                | VK_END
+                | VK_PRIOR
+                | VK_NEXT
+                | VK_DELETE
+        ) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        },
+    );
+    out.extend(releases.into_iter().rev());
+    Ok(())
 }
