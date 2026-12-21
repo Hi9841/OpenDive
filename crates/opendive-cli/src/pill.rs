@@ -27,20 +27,31 @@ pub fn show(title: &str, body: &str, seconds: u64) {
 pub fn idle() {
     show("", "", 0)
 }
-pub fn start(hint: String) -> Result<Pill> {
+static LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn level(value: f32) {
+    LEVEL.store(
+        (value * 12.).min(1.).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    )
+}
+pub fn listening() {
+    level(0.);
+    show("Listening", "", 0)
+}
+pub fn start() -> Result<Pill> {
     let (tx, rx) = mpsc::channel();
     let (ok, ready) = mpsc::sync_channel(1);
     ensure!(TX.set(tx).is_ok(), "Voice overlay already running");
     std::thread::Builder::new()
         .name("opendive-indicator".into())
-        .spawn(move || unsafe { render(rx, ok, hint) })?;
+        .spawn(move || unsafe { render(rx, ok) })?;
     ensure!(ready.recv()?, "Could not start the OpenDive indicator");
     Ok(Pill)
 }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
-unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>, hint: String) {
+unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>) {
     unsafe {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
@@ -103,8 +114,10 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>, hint:
         let mut msg: MSG = std::mem::zeroed();
         let start = Instant::now();
         let mut expiry = start;
-        let mut width = 220f32;
-        let mut height = 56f32;
+        let mut width = 108f32;
+        let mut strength = 0f32;
+        let mut shown = false;
+        let mut height = 38f32;
         let mut title = String::new();
         let mut body = String::new();
         let mut first = true;
@@ -114,134 +127,110 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>, hint:
             while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
                 DispatchMessageW(&msg);
             }
-            match rx.recv_timeout(Duration::from_millis(
-                if expiry > Instant::now() || width > 221. {
-                    16
-                } else {
-                    66
-                },
-            )) {
+            if first {
+                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                let _ = ready.send(true);
+                first = false;
+            }
+            match rx.recv_timeout(Duration::from_millis(if shown { 16 } else { 250 })) {
                 Ok(Event::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Event::Status(t, b, secs)) => {
                     title = t;
                     body = b;
-                    expiry = Instant::now() + Duration::from_secs(secs)
+                    expiry = Instant::now() + Duration::from_secs(secs);
                 }
                 _ => {}
             }
-            let active = Instant::now() < expiry;
-            let long = active && body.chars().count() > 44;
-            let tw = if long {
-                488.
-            } else if active {
-                370.
+            let listening = title == "Listening";
+            if !listening && Instant::now() >= expiry {
+                if shown {
+                    ShowWindow(hwnd, SW_HIDE);
+                    shown = false;
+                    title.clear();
+                    body.clear();
+                    width = 108.;
+                    height = 38.;
+                }
+                continue;
+            }
+            let busy = title == "Reading screen";
+            let compact = listening || busy;
+            let long = body.chars().count() > 43;
+            let (tw, th) = if compact {
+                (112., 38.)
+            } else if long {
+                (482., 126.)
             } else {
-                220.
+                (364., 72.)
             };
-            let th = if long {
-                124.
-            } else if active {
-                70.
-            } else {
-                56.
-            };
-            width += (tw - width) * 0.28;
-            height += (th - height) * 0.28;
+            width += (tw - width) * 0.32;
+            height += (th - height) * 0.32;
             let w = width.round() as i32;
             let h = height.round() as i32;
             let t = start.elapsed().as_secs_f32();
+            let input = f32::from_bits(LEVEL.load(std::sync::atomic::Ordering::Relaxed));
+            strength += (input - strength) * if input > strength { 0.6 } else { 0.14 };
             pixels.fill(0);
-            let r = (h / 2).min(28);
+            let r = (h / 2 - 2).min(22);
             for y in 0..h {
                 for x in 0..w {
-                    let dx = (r - x).max(x - (w - r - 1)).max(0);
-                    let dy = (r - y).max(y - (h - r - 1)).max(0);
-                    let d = ((dx * dx + dy * dy) as f32).sqrt();
-                    let alpha = (r as f32 + 0.5 - d).clamp(0., 1.);
-                    let edge = if d > r as f32 - 1. || x == 0 || x == w - 1 || y == 0 || y == h - 1
-                    {
-                        34
-                    } else {
-                        0
-                    };
-                    let v = 19 + 9 * (h - y) / h + edge;
-                    let c = |n: i32| (n as f32 * alpha) as u32;
-                    let color = (c(v) << 16) | (c(v + 2) << 8) | c(v + 8);
-                    pixels[(500 * y + x) as usize] = ((alpha * 255.) as u32) << 24 | color;
-                }
-            }
-            // Soft blue sphere with a moving cyan highlight and five white audio bars.
-            for y in -18i32..=18 {
-                for x in -18i32..=18 {
-                    let d = ((x * x + y * y) as f32).sqrt();
-                    if d > 18. {
+                    let dx = (r + 2 - x).max(x - (w - r - 3)).max(0);
+                    let dy = (r + 2 - y).max(y - (h - r - 3)).max(0);
+                    let dist = ((dx * dx + dy * dy) as f32).sqrt() - r as f32;
+                    if dist >= 0.5 {
                         continue;
                     }
-                    let glow = (1.
-                        - (((x as f32 + 6. * t.sin()).powi(2) + (y as f32 + 9.).powi(2)).sqrt()
-                            / 26.))
-                        .max(0.);
-                    let bar = (x + 8) % 4 <= 1
-                        && (-8..=9).contains(&x)
-                        && y.abs()
-                            <= if active {
-                                3 + (6. * (t * 6. + (x / 4) as f32).sin().abs()) as i32
-                            } else {
-                                2 + (4 - x.abs() / 2)
-                            };
-                    let rgb = if bar {
-                        0xffffff
-                    } else {
-                        ((57 + (60. * glow) as u32) << 16)
-                            | ((91 + (146. * glow) as u32) << 8)
-                            | 250
-                    };
-                    pixels[((y + h / 2) * 500 + 29 + x) as usize] = 0xff000000 | rgb;
+                    let a = (0.5 - dist).min(1.);
+                    let rim = (dist + 1.4).clamp(0., 1.) * 69.;
+                    let base = 16. + 10. * (1. - y as f32 / h as f32) + rim;
+                    let color = |v: f32| ((base + v) * a) as u32;
+                    pixels[(500 * y + x) as usize] =
+                        ((a * 255.) as u32) << 24 | color(0.) << 16 | color(1.) << 8 | color(6.);
                 }
             }
-            let label = if active { &title } else { "OpenDive" };
-            let detail = if active { &body } else { &hint };
-            let draw = |s: &str, top, bottom, font, color, flags| {
-                let text = wide(s);
-                let mut rect = RECT {
-                    left: 58,
-                    top,
-                    right: w - 17,
-                    bottom,
+            if compact {
+                for i in 0..13 {
+                    let phase = i as f32 * 0.76;
+                    let height = if busy {
+                        2. + 5. * (0.5 + 0.5 * (t * 6. - phase).sin())
+                    } else {
+                        1.5 + 1.2 * (1. + (t * 3. - phase).sin())
+                            + strength * 8. * (0.64 + 0.36 * (phase + t * 12.).sin())
+                    };
+                    let x = w / 2 + (i - 6) * 6;
+                    let color = if busy { 0xffa0baff } else { 0xfff4f6ff };
+                    for y in -12i32..=12 {
+                        if y.abs() as f32 <= height {
+                            let p = ((h / 2 + y) * 500 + x) as usize;
+                            pixels[p - 1..=p + 1].fill(color);
+                        }
+                    }
+                }
+            } else if w > 190 {
+                let draw = |s: &str, top, bottom, font, color, flags| {
+                    let text = wide(s);
+                    let mut rect = RECT {
+                        left: 22,
+                        top,
+                        right: w - 22,
+                        bottom,
+                    };
+                    SelectObject(dc, font);
+                    SetTextColor(dc, color);
+                    DrawTextW(
+                        dc,
+                        text.as_ptr(),
+                        text.len() as i32,
+                        &mut rect,
+                        flags | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
                 };
-                SelectObject(dc, font);
-                SetTextColor(dc, color);
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    text.len() as i32,
-                    &mut rect,
-                    flags | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
-            };
-            draw(
-                label,
-                if long { 13 } else { h / 2 - 21 },
-                h / 2 + 1,
-                bold,
-                0xffffff,
-                DT_SINGLELINE,
-            );
-            draw(
-                detail,
-                if long { 38 } else { h / 2 + 1 },
-                h - 5,
-                normal,
-                0xe4d6ca,
-                if long { DT_WORDBREAK } else { DT_SINGLELINE },
-            );
-            GdiFlush();
-            // GDI clears alpha on glyphs. Restore it inside the text rectangle only.
-            for y in 4..h - 4 {
-                for x in 57..w - 16 {
-                    let pixel = &mut pixels[(500 * y + x) as usize];
-                    if *pixel != 0 {
-                        *pixel |= 0xff000000;
+                draw(&title, 13, 34, bold, 0xffcc9a, DT_SINGLELINE);
+                draw(&body, 37, h - 9, normal, 0xfff8f4, DT_WORDBREAK);
+                GdiFlush();
+                for y in 11..h - 8 {
+                    for x in 21..w - 20 {
+                        pixels[(y * 500 + x) as usize] |= 0xff000000;
                     }
                 }
             }
@@ -267,11 +256,9 @@ unsafe fn render(rx: mpsc::Receiver<Event>, ready: mpsc::SyncSender<bool>, hint:
                 &blend,
                 ULW_ALPHA,
             );
-            if first {
+            if !shown && ok != 0 {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-                let _ = ready.send(ok != 0);
-                first = false;
+                shown = true;
             }
         }
         SelectObject(dc, old_font);

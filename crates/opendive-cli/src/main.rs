@@ -78,6 +78,9 @@ enum Commands {
         /// Listen for your wake phrase until Esc
         #[arg(long)]
         hands_free: bool,
+        /// Quiet time that ends a spoken command, in milliseconds
+        #[arg(long, default_value_t=850, value_parser=clap::value_parser!(u64).range(300..=5000))]
+        silence_ms: u64,
         /// Wake phrase for hands-free mode
         #[arg(long, env="OPENDIVE_WAKE_WORD", default_value="OpenDive")]
         wake_word: String,
@@ -198,8 +201,8 @@ async fn main() -> Result<()> {
 
     match cli.command {
         #[cfg(windows)]
-        Commands::Voice { parakeet_model, execute, hands_free, wake_word, replay_pcm } =>
-            voice::listen(cfg, parakeet_model, execute, hands_free, wake_word, replay_pcm).await,
+        Commands::Voice { parakeet_model, execute, hands_free, wake_word, silence_ms, replay_pcm } =>
+            voice::listen(cfg, parakeet_model, execute, hands_free, wake_word, silence_ms, replay_pcm).await,
         Commands::Run {
             task,
             mode,

@@ -1,10 +1,10 @@
-param([string]$WakeWord = $env:OPENDIVE_WAKE_WORD, [string]$ReplayPcm, [switch]$Execute, [switch]$HandsFree, [string]$Model = $env:PARAKEET_MODEL)
+param([ValidateRange(300,5000)][int]$SilenceMs = 850, [string]$WakeWord = $env:OPENDIVE_WAKE_WORD, [string]$ReplayPcm, [switch]$Execute, [switch]$HandsFree, [string]$Model = $env:PARAKEET_MODEL)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'target\release\opendive.exe'
 if (!(Test-Path -LiteralPath $exe)) { throw 'Build OpenDive in release mode first.' }
 & "$PSScriptRoot\setup-voice.ps1" -Model $Model
-$flags = @('voice','--parakeet-model',$env:PARAKEET_MODEL)
+$flags = @('voice','--silence-ms',$SilenceMs.ToString(),'--parakeet-model',$env:PARAKEET_MODEL)
 if ($WakeWord) { $flags += @("--wake-word", $WakeWord) }
 if ($ReplayPcm) { $flags += @("--replay-pcm", $ReplayPcm) }
 if ($Execute) { $flags += '--execute' }

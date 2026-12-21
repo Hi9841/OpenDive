@@ -23,11 +23,17 @@ fn held(k: u16) -> bool {
 #[derive(Debug, PartialEq, Clone)]
 enum Plan {
     Wake,
+    App(String, bool),
+    Arrange(String),
+    Shortcut(&'static str),
+    SystemKeys(&'static [u16]),
+    Dictate(String),
     Scroll(i32),
     History(bool),
     Click(String),
     Undo,
     Question(String),
+    Unsupported,
     Ignore,
 }
 impl Plan {
@@ -63,7 +69,49 @@ impl Plan {
         } else if free {
             return Self::Ignore;
         }
+        let cmd = cmd
+            .strip_prefix("please ")
+            .unwrap_or(cmd)
+            .trim_end_matches(", please")
+            .trim_end_matches(" please");
+        let cmd = cmd
+            .strip_prefix("can you ")
+            .or_else(|| cmd.strip_prefix("could you "))
+            .unwrap_or(cmd);
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
         match cmd {
+            "open settings" | "open windows settings" => Self::SystemKeys(&[VK_LWIN, VK_I]),
+            "open file explorer" | "open explorer" | "open files" => {
+                Self::SystemKeys(&[VK_LWIN, VK_E])
+            }
+            "show desktop" | "show the desktop" => Self::SystemKeys(&[VK_LWIN, VK_D]),
+            "snap left" | "snap window left" => Self::SystemKeys(&[VK_LWIN, VK_LEFT]),
+            "snap right" | "snap window right" => Self::SystemKeys(&[VK_LWIN, VK_RIGHT]),
+            "volume up" | "turn up the volume" => Self::SystemKeys(&[VK_VOLUME_UP]),
+            "volume down" | "turn down the volume" => Self::SystemKeys(&[VK_VOLUME_DOWN]),
+            "toggle mute" => Self::SystemKeys(&[VK_VOLUME_MUTE]),
+            "play pause" | "toggle playback" => Self::SystemKeys(&[VK_MEDIA_PLAY_PAUSE]),
+            "next track" | "next song" => Self::SystemKeys(&[VK_MEDIA_NEXT_TRACK]),
+            "previous track" | "previous song" => Self::SystemKeys(&[VK_MEDIA_PREV_TRACK]),
+            "minimize" | "minimize window" | "minimize this window" => {
+                Self::Arrange("minimize".into())
+            }
+            "maximize" | "maximize window" | "maximize this window" => {
+                Self::Arrange("maximize".into())
+            }
+            "restore window" | "restore this window" => Self::Arrange("restore".into()),
+            "new tab" | "open a new tab" | "open new tab" => Self::Shortcut("ctrl+t"),
+            "next tab" | "switch to the next tab" => Self::Shortcut("ctrl+tab"),
+            "previous tab" => Self::Shortcut("ctrl+shift+tab"),
+            "reopen closed tab" => Self::Shortcut("ctrl+shift+t"),
+            "reload" | "refresh" | "refresh page" => Self::Shortcut("ctrl+r"),
+            "find" | "find on page" => Self::Shortcut("ctrl+f"),
+            "select all" => Self::Shortcut("ctrl+a"),
+            "copy" | "copy that" => Self::Shortcut("ctrl+c"),
+            "paste" | "paste that" => Self::Shortcut("ctrl+v"),
+            "zoom in" => Self::Shortcut("ctrl+="),
+            "zoom out" => Self::Shortcut("ctrl+-"),
+            "reset zoom" => Self::Shortcut("ctrl+0"),
             "scroll down" => Self::Scroll(-480),
             "scroll up" => Self::Scroll(480),
             "go back" => Self::History(false),
@@ -71,6 +119,35 @@ impl Plan {
             "undo" | "undo that" => Self::Undo,
             "" | "cancel" | "stop" => Self::Ignore,
             _ => {
+                for prefix in ["open ", "launch ", "start ", "switch to ", "bring up "] {
+                    if let Some(name) = cmd.strip_prefix(prefix) {
+                        let name = name.trim().trim_end_matches(" app");
+                        if name.is_empty()
+                            || name.len() > 90
+                            || name.contains([';', '/', '\\', ':'])
+                        {
+                            return Self::Ignore;
+                        }
+                        return Self::App(name.to_owned(), prefix == "switch to ");
+                    }
+                }
+                if let Some(content) = cmd.strip_prefix("type ") {
+                    if content.is_empty() || content.contains(['\r', '\n']) {
+                        return Self::Ignore;
+                    }
+                    let raw = text.trim().trim_end_matches(['.', '!', '?']);
+                    let offset = lower.len()
+                        - lower
+                            .trim_end_matches(", please")
+                            .trim_end_matches(" please")
+                            .len();
+                    let end = raw.len() - offset;
+                    return Self::Dictate(
+                        raw.get(end - content.len()..end)
+                            .unwrap_or(content)
+                            .to_owned(),
+                    );
+                }
                 if let Some(label) = cmd.strip_prefix("click ") {
                     let name = label.trim();
                     if name.is_empty()
@@ -96,8 +173,34 @@ impl Plan {
                     } else {
                         Self::Click(name.into())
                     }
-                } else {
+                } else if matches!(
+                    cmd.split_whitespace().next(),
+                    Some(
+                        "what"
+                            | "which"
+                            | "who"
+                            | "why"
+                            | "where"
+                            | "when"
+                            | "how"
+                            | "is"
+                            | "are"
+                            | "do"
+                            | "does"
+                            | "can"
+                            | "describe"
+                            | "explain"
+                            | "summarize"
+                            | "read"
+                            | "tell"
+                            | "show"
+                    )
+                ) || cmd.starts_with("what's ")
+                    || text.trim_end().ends_with('?')
+                {
                     Self::Question(cmd.to_owned())
+                } else {
+                    Self::Unsupported
                 }
             }
         }
@@ -111,6 +214,54 @@ impl Plan {
     }
     fn dispatch(&self, desktop: &CuaDesktop, window: VoiceWindow, execute: bool) -> Result<()> {
         let action = match self {
+            Self::App(name, switch) => return desktop.open_app(name, *switch, execute),
+            Self::SystemKeys(keys) => {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+                if execute {
+                    ensure!(VoiceWindow::current()? == window, "Active window changed");
+                    ensure!(
+                        ![VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+                            .into_iter()
+                            .any(held),
+                        "Release modifier keys first"
+                    );
+                    let inputs: Vec<_> = keys
+                        .iter()
+                        .chain(keys.iter().rev())
+                        .enumerate()
+                        .map(|(i, &key)| {
+                            let mut input: INPUT = unsafe { std::mem::zeroed() };
+                            input.r#type = INPUT_KEYBOARD;
+                            input.Anonymous.ki.wVk = key;
+                            input.Anonymous.ki.dwFlags =
+                                if i >= keys.len() { KEYEVENTF_KEYUP } else { 0 }
+                                    | if matches!(key, VK_E | VK_D | VK_I) {
+                                        0
+                                    } else {
+                                        KEYEVENTF_EXTENDEDKEY
+                                    };
+                            input
+                        })
+                        .collect();
+                    let sent = unsafe {
+                        SendInput(
+                            inputs.len() as u32,
+                            inputs.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        )
+                    };
+                    ensure!(
+                        sent as usize == inputs.len(),
+                        "Windows blocked the shortcut"
+                    );
+                }
+                return Ok(());
+            }
+            Self::Shortcut(chord) => Action::Key {
+                chord: chord.to_string(),
+            },
+            Self::Arrange(cmd) => return window.arrange(cmd, execute),
+            Self::Dictate(text) => Action::Type { text: text.clone() },
             Self::Scroll(dy) => Action::Scroll { dx: 0, dy: *dy },
             Self::History(f) => Action::Key {
                 chord: if *f { "alt+right" } else { "alt+left" }.into(),
@@ -156,15 +307,18 @@ fn load_model(dir: &str) -> Result<ParakeetTDT> {
     Ok(ParakeetTDT::from_pretrained(path, Some(cfg))?)
 }
 
+#[cfg(test)]
 fn decode(state: &mut ParakeetTDT, samples: &[f32], free: bool) -> Result<Plan> {
+    Ok(Plan::parse(&transcribe(state, samples)?, free))
+}
+fn transcribe(state: &mut ParakeetTDT, samples: &[f32]) -> Result<Zeroizing<String>> {
     if samples.len() < 2400 {
-        return Ok(Plan::Ignore);
+        return Ok(Zeroizing::new(String::new()));
     }
     let result = state.transcribe_samples(samples.to_vec(), 16000, 1, None)?;
     let text = Zeroizing::new(result.text);
-    #[cfg(test)]
-    println!("Fixture transcript: {}", text.as_str());
-    Ok(Plan::parse(&text, free))
+
+    Ok(text)
 }
 
 #[derive(Default)]
@@ -173,13 +327,15 @@ struct Speech {
     scanned: usize,
     last: usize,
     onset: usize,
+    level: f32,
 }
 impl Speech {
     // Scan 10 ms blocks once. Keep a short lead-in for quiet consonants.
     fn scan(&mut self) {
         while self.scanned + 160 <= self.samples.len() {
             let frame = &self.samples[self.scanned..self.scanned + 160];
-            if frame.iter().map(|s| s * s).sum::<f32>() > 160.0 * 0.008 * 0.008 {
+            self.level = (frame.iter().map(|s| s * s).sum::<f32>() / 160.).sqrt();
+            if self.level > 0.008 {
                 if self.last == 0 {
                     self.onset = self.scanned.saturating_sub(3200)
                 }
@@ -193,6 +349,7 @@ impl Speech {
     }
 }
 
+static SILENCE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 static WAKE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 fn wake() -> &'static str {
     WAKE.get().map(String::as_str).unwrap_or("opendive")
@@ -253,7 +410,9 @@ fn detect(
     let mut target = None;
     let mut draft = None;
     let mut released = false;
-    let mut awake: Option<Instant> = None;
+    let mut awake = !free;
+    let mut prefix = Zeroizing::new(String::new());
+    let silence = *SILENCE.get().unwrap_or(&850);
     let mut last_audio = Instant::now();
     loop {
         if held(VK_ESCAPE) {
@@ -263,13 +422,6 @@ fn detect(
         if !free && !held(VK_RCONTROL) && !released {
             pause()?;
             released = true
-        }
-        if let Some(since) = awake {
-            if speech.last == 0 && since.elapsed() >= Duration::from_secs(8) {
-                crate::pill::idle();
-                println!("Listening timed out. Say {} again.", wake());
-                return Ok(target.map(|w| (w, Plan::Ignore)));
-            }
         }
         {
             let mut batch = audio.lock().unwrap();
@@ -288,47 +440,79 @@ fn detect(
             speech.scanned -= 3200;
         }
         if speech.last != 0 && target.is_none() {
-            target = Some(VoiceWindow::current()?);
-            println!("Speech detected.")
+            target = VoiceWindow::current().ok();
         }
-        if speech.samples.len() >= 240000 {
-            eprintln!("Command exceeded 15 seconds. Discarded.");
-            while !free && held(VK_RCONTROL) {
-                sleep(Duration::from_millis(10))
+        if awake && speech.last > 0 {
+            crate::pill::level(if speech.quiet_ms() < 50 {
+                speech.level
+            } else {
+                0.
+            });
+        }
+        // Keep audio memory bounded even if a speaker never pauses.
+        if speech.samples.len() >= 16_000 * 20 && !released && speech.last > 160 {
+            // Leave the final voiced frame and trailing silence for endpoint detection.
+            let cut = speech.last.saturating_sub(160);
+            let spoken = transcribe(state, &speech.samples[speech.onset.min(cut)..cut])?;
+            if awake || !prefix.is_empty() || !matches!(Plan::parse(&spoken, true), Plan::Ignore) {
+                prefix.push_str(&spoken);
+                prefix.push(' ');
+                if !awake {
+                    crate::pill::listening();
+                }
+            } else {
+                target = None
             }
-            return Ok(target.map(|w| (w, Plan::Ignore)));
+            let tail = speech.samples.split_off(cut.max(160));
+            speech = Speech::default();
+            speech.samples = Zeroizing::new(tail);
+            draft = None;
+            continue;
         }
-        let finished = if free {
-            speech.last > 0 && speech.quiet_ms() >= 280
-        } else {
-            released
-        };
-        if speech.last != 0
-            && (finished || speech.quiet_ms() >= 70)
+        if speech.last > 0
+            && (released || speech.quiet_ms() >= 160)
             && !matches!(draft,Some((end,_)) if end==speech.last)
         {
-            let plan = decode(
-                state,
-                &speech.samples[speech.onset..],
-                free && awake.is_none(),
-            )?;
+            let spoken = transcribe(state, &speech.samples[speech.onset..])?;
+            let plan = Plan::parse(&format!("{}{}", prefix.as_str(), spoken.as_str()), !awake);
+            if !awake && !matches!(plan, Plan::Ignore | Plan::Wake) {
+                crate::pill::listening();
+            }
             draft = Some((speech.last, plan));
-            // New audio may contain a correction. Drain it before any dispatch.
             if !released {
                 continue;
             }
         }
-        if finished {
+        if free
+            && !awake
+            && speech.quiet_ms() >= 200
+            && matches!(draft,Some((end,Plan::Wake)) if end==speech.last)
+        {
+            // The next utterance gets its own target. There is no command-start timer.
+            awake = true;
+            target = None;
+            draft = None;
+            prefix.clear();
+            speech = Speech::default();
+            crate::pill::listening();
+            continue;
+        }
+        if released || (free && speech.last > 0 && speech.quiet_ms() >= silence) {
             let plan = draft.take().map(|(_, plan)| plan).unwrap_or(Plan::Ignore);
-            if plan == Plan::Wake && free {
+            if free && (plan == Plan::Wake || (!awake && plan == Plan::Ignore)) {
+                crate::pill::idle();
+                if plan == Plan::Wake {
+                    awake = true;
+                    crate::pill::listening();
+                }
                 speech = Speech::default();
-                awake = Some(Instant::now());
-                println!("Wake detected. Listening for 8 seconds.");
-                crate::pill::show("Listening", "Say a command", 8);
+                target = None;
+                prefix.clear();
                 continue;
             }
-            if plan == Plan::Ignore && free && awake.is_none() {
-                println!("No command accepted. Say {}, then pause.", wake());
+            if free && target.is_none() {
+                crate::pill::idle();
+                return Ok(Some((VoiceWindow::current()?, Plan::Ignore)));
             }
             return Ok(target.map(|w| (w, plan)));
         }
@@ -341,6 +525,7 @@ pub async fn listen(
     execute: bool,
     free: bool,
     word: String,
+    silence_ms: u64,
     replay: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let display_word = word.trim().to_owned();
@@ -354,21 +539,13 @@ pub async fn listen(
         "Use a wake phrase of 1 to 32 letters, digits, spaces or hyphens"
     );
     let _ = WAKE.set(word);
-    let _pill = crate::pill::start(if free {
-        format!("Say {display_word}")
-    } else {
-        "Hold Right Ctrl".into()
-    })?;
+    let _ = SILENCE.set(silence_ms as usize);
+    let _pill = crate::pill::start()?;
     let mut desktop = CuaDesktop::new()?;
     let mut vision = crate::vision::Vision::new(&cfg)?;
-    if let Err(e) = vision.ready(&mut cfg).await {
-        eprintln!("Screen questions unavailable: {e:#}. Local commands still work.");
-        crate::pill::show("Voice only", "Check Ollama in the terminal", 6);
-    } else {
-        println!("Screen questions ready | {}", cfg.inference.model);
-    }
     let mut state = load_model(&model)?;
     if let Some(path) = replay {
+        println!("Replay input ready.");
         let bytes = Zeroizing::new(std::fs::read(path)?);
         ensure!(
             bytes.len() % 2 == 0 && bytes.len() <= 16000 * 2 * 20,
@@ -387,7 +564,9 @@ pub async fn listen(
                 );
                 sleep(Duration::from_millis(10));
             }
-            dest.lock().unwrap().extend([0.; 16000]);
+            dest.lock()
+                .unwrap()
+                .extend(vec![0.; (silence_ms as usize + 250) * 16]);
             sleep(Duration::from_secs(2));
             ended.store(true, Ordering::Release)
         });
@@ -416,7 +595,7 @@ pub async fn listen(
         "{} Esc exits. Execute: {execute}",
         if free {
             format!(
-                "Hands-free mic active. Say {}, wait for Listening, then speak.",
+                "Hands-free mic active. Say {}, then speak when the waveform appears.",
                 wake()
             )
         } else {
@@ -431,7 +610,7 @@ pub async fn listen(
             sleep(Duration::from_millis(6))
         }
         if !free {
-            crate::pill::show("Listening", "Release Right Ctrl when ready", 15);
+            crate::pill::listening();
         }
         let command = match format.sample_format() {
             cpal::SampleFormat::F32 => listen_once::<f32>(&mic, &config, &mut state, free)?,
@@ -448,8 +627,16 @@ pub async fn listen(
         if held(VK_ESCAPE) {
             return Ok(());
         }
+        if plan == Plan::Unsupported {
+            crate::pill::show(
+                "Command unavailable",
+                "Try opening an app or asking about the screen.",
+                4,
+            );
+            continue;
+        }
         if plan == Plan::Wake {
-            println!("Hold Right Ctrl and say your command.");
+            crate::pill::idle();
             continue;
         }
         if plan == Plan::Ignore {
@@ -489,17 +676,11 @@ pub async fn listen(
         if !undoing {
             undo = plan.inverse().map(|p| (window, p, Instant::now()))
         }
-        crate::pill::show(
-            if execute { "Sent" } else { "Preview" },
-            &match &plan {
-                Plan::Click(name) => format!("Click {name}"),
-                Plan::Scroll(n) => if *n > 0 { "Scroll up" } else { "Scroll down" }.into(),
-                Plan::History(f) => if *f { "Go forward" } else { "Go back" }.into(),
-                _ => "Done".into(),
-            },
-            3,
-        );
-        println!("{} {plan:?}", if execute { "Sent" } else { "Preview" });
+        if execute {
+            crate::pill::idle()
+        } else {
+            crate::pill::show("Preview", "No input sent", 2)
+        }
     }
 }
 
@@ -529,7 +710,7 @@ fn voice_rules() {
     assert_eq!(Plan::Click("settings".into()).inverse(), None);
     assert!(matches!(
         Plan::parse("scroll down, no wait", false),
-        Plan::Question(_)
+        Plan::Unsupported
     ));
 }
 #[test]
@@ -614,6 +795,23 @@ fn voice_click_fixture() {
             start.elapsed().as_millis()
         );
     }
+    let window = VoiceWindow::current().unwrap();
+    for (cmd, maximized) in [("maximize this window", true), ("restore window", false)] {
+        assert_eq!(unsafe { GetForegroundWindow() } as usize, hwnd);
+        Plan::parse(cmd, false)
+            .dispatch(&desktop, window, true)
+            .unwrap();
+        let start = Instant::now();
+        while (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd as _) } != 0)
+            != maximized
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "Window did not change state"
+            );
+            sleep(Duration::from_millis(10));
+        }
+    }
 }
 #[test]
 #[ignore = "Requires PARAKEET_MODEL and two local 16 kHz PCM fixtures"]
@@ -639,7 +837,7 @@ fn standalone_wake_fixture() {
     let command = clip(&std::env::var("VOICE_PCM").unwrap());
     assert_eq!(decode(&mut model, &wake, true).unwrap(), Plan::Wake);
     let previous = VoiceWindow::current().unwrap();
-    let notice = crate::pill::start("Voice test".into()).unwrap();
+    let notice = crate::pill::start().unwrap();
     crate::pill::show("Listening", "Say a command", 8);
     sleep(Duration::from_millis(750));
     assert_eq!(VoiceWindow::current().unwrap(), previous);
@@ -657,10 +855,112 @@ async fn ask(
     desktop: &mut CuaDesktop,
     text: &str,
 ) -> Result<()> {
-    println!("Screen question: {text}");
-    crate::pill::show("Looking at your screen", text, 90);
+    crate::pill::show("Reading screen", "", 90);
     let answer = vision.answer(cfg, desktop, text).await?;
     println!("OpenDive: {answer}");
     crate::pill::show("OpenDive", &answer, 12);
     Ok(())
+}
+
+#[test]
+fn only_authorized_commands_route_to_windows() {
+    assert_eq!(Plan::parse("Open Google Chrome.", true), Plan::Ignore);
+    assert_eq!(Plan::parse("Volume up", true), Plan::Ignore);
+    assert!(matches!(
+        Plan::parse("OpenDive, open settings", true),
+        Plan::SystemKeys([_, _])
+    ));
+    assert!(matches!(
+        Plan::parse("OpenDive, volume down", true),
+        Plan::SystemKeys([_])
+    ));
+    assert_eq!(
+        Plan::parse("OpenDive, type Hello World, please.", true),
+        Plan::Dictate("Hello World".into())
+    );
+    assert_eq!(Plan::parse("OpenDive, cancel", true), Plan::Ignore);
+    assert_eq!(
+        Plan::parse("OpenDive, run a mystery task", true),
+        Plan::Unsupported
+    );
+    assert!(matches!(
+        Plan::parse("OpenDive, what is this?", true),
+        Plan::Question(_)
+    ));
+    assert_eq!(
+        Plan::with_word("Nova, open Google Chrome!", true, "nova"),
+        Plan::App("google chrome".into(), false)
+    );
+    assert_eq!(
+        Plan::parse("Open Google Chrome.", false),
+        Plan::App("google chrome".into(), false)
+    );
+    assert_eq!(
+        Plan::parse("Switch to Spotify.", false),
+        Plan::App("spotify".into(), true)
+    );
+    assert_eq!(Plan::parse("Open C:/bad.exe", false), Plan::Ignore);
+    assert_eq!(
+        Plan::parse("OpenDive, maximize this window", true),
+        Plan::Arrange("maximize".into())
+    );
+    assert_eq!(
+        Plan::parse("OpenDive, type Hello World.", true),
+        Plan::Dictate("Hello World".into())
+    );
+    assert_eq!(
+        Plan::parse("OpenDive, new tab", true),
+        Plan::Shortcut("ctrl+t")
+    );
+}
+
+#[test]
+#[ignore = "Opens Google Chrome. Use scripts/test-voice-chrome.ps1"]
+fn chrome_after_wake() {
+    let mut state = load_model(&std::env::var("PARAKEET_MODEL").unwrap()).unwrap();
+    let desktop = CuaDesktop::new().unwrap();
+    let _ui = crate::pill::start().unwrap();
+    let audio: Samples = Arc::default();
+    let failed = Arc::new(AtomicBool::new(false));
+    let ended = failed.clone();
+    let packet = audio.clone();
+    let bytes = std::fs::read(std::env::var("VOICE_PCM").unwrap()).unwrap();
+    let start = Instant::now();
+    std::thread::spawn(move || {
+        for chunk in bytes.chunks(640) {
+            packet.lock().unwrap().extend(
+                chunk
+                    .chunks_exact(2)
+                    .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.),
+            );
+            sleep(Duration::from_millis(20))
+        }
+        packet.lock().unwrap().extend([0.; 16000]);
+        sleep(Duration::from_secs(3));
+        ended.store(true, Ordering::Release);
+    });
+    let (window, plan) = detect(&mut state, true, audio, failed, || Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        start.elapsed() > Duration::from_secs(10),
+        "Command accepted before wake"
+    );
+    assert_eq!(plan, Plan::App("google chrome".into(), false));
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let hwnd = FindWindowW(
+            windows_sys::core::w!("STATIC"),
+            windows_sys::core::w!("OpenDive Voice"),
+        );
+        assert!(!hwnd.is_null() && IsWindowVisible(hwnd) != 0);
+        let mut rect = std::mem::zeroed();
+        assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (112, 38));
+        crate::pill::idle();
+        sleep(Duration::from_millis(100));
+        assert_eq!(IsWindowVisible(hwnd), 0);
+    }
+    plan.dispatch(&desktop, window, true).unwrap();
+    println!("Chrome in foreground after separate wake and nine-second pause.");
 }

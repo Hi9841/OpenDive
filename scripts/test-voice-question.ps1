@@ -52,7 +52,7 @@ try {
     if (!$p.MainWindowHandle) { throw 'No test window' }
     $result = & "$PSScriptRoot\voice.ps1" -HandsFree -WakeWord $WakeWord -ReplayPcm $pcm
     $result
-    if (!($result -match '^Wake detected') -or !($result -match "^OpenDive: .*$expected")) { throw "Expected a wake event and the answer $expected" }
+    if (!($result -match '^Replay input ready') -or !($result -match "^OpenDive: .*$expected")) { throw "Expected replay and the answer $expected" }
 } finally {
     if (!$p.HasExited) { $p.Kill() }
 }

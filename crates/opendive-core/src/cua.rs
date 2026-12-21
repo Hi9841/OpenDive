@@ -365,7 +365,10 @@ impl CuaDesktop {
                 let token = exact_token(state, name)?;
                 json!({"click":{"element_token":token}})
             }
-            (Some(a @ (Action::Key { .. } | Action::Scroll { .. })), None) => {
+            (
+                Some(a @ (Action::Key { .. } | Action::Scroll { .. } | Action::Type { .. })),
+                None,
+            ) => {
                 let (tool, args) = commands(a).pop().context("Empty voice command")?;
                 json!({"tool":tool,"args":args})
             }
@@ -402,4 +405,121 @@ fn requires_unique_enabled_control() {
     state["elements"][1]["enabled"] = json!(false);
     state["truncated"] = json!(true);
     assert!(exact_token(&state, "Settings").is_err());
+}
+
+#[cfg(windows)]
+impl CuaDesktop {
+    /// Only launch entries returned by the Windows app catalog. Never execute dictated paths.
+    pub fn open_app(&self, requested: &str, switch_only: bool, execute: bool) -> Result<()> {
+        let name = match requested {
+            "chrome" | "google chrome" | "chrome browser" | "google chrome browser" => {
+                "google chrome"
+            }
+            "edge" => "microsoft edge",
+            "calculator" | "calc" => "windows calculator",
+            "notepad" => "windows notepad",
+            "explorer" | "files" => "file explorer",
+            "vs code" => "visual studio code",
+            other => other,
+        };
+        let mut rpc = self.mcp.lock();
+        let result = rpc.call("list_apps", json!({}))?;
+        let apps = result["structuredContent"]["apps"]
+            .as_array()
+            .context("Windows app catalog unavailable")?;
+        let matches = |app: &&Value| {
+            app["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name) || n.eq_ignore_ascii_case(requested))
+        };
+        let mut installed = apps
+            .iter()
+            .filter(matches)
+            .filter_map(|app| app["launch_path"].as_str())
+            .filter(|p| !p.is_empty());
+        let path = installed.next();
+        ensure!(
+            installed.all(|p| Some(p) == path),
+            "More than one installed app matches"
+        );
+        let exe = path
+            .and_then(|p| {
+                p.strip_prefix('"')
+                    .and_then(|q| q.split('"').next())
+                    .or_else(|| p.split_whitespace().next())
+            })
+            .and_then(|s| std::path::Path::new(s).file_name()?.to_str());
+        let running = apps.iter().filter(|a| a["running"] == true).find(|a| {
+            matches(a)
+                || a["name"]
+                    .as_str()
+                    .zip(exe)
+                    .is_some_and(|(n, e)| n.eq_ignore_ascii_case(e))
+        });
+        let pid = running.and_then(|a| a["pid"].as_u64()).filter(|p| *p > 0);
+        ensure!(pid.is_some() || !switch_only, "App is not running");
+        ensure!(pid.is_some() || path.is_some(), "No matching installed app");
+        if !execute {
+            return Ok(());
+        }
+        let (pid, mut hwnd) = if let Some(pid) = pid {
+            (pid, None)
+        } else {
+            let launch = rpc.call("launch_app", json!({"launch_path":path}))?;
+            let app = &launch["structuredContent"];
+            (
+                app["pid"]
+                    .as_u64()
+                    .filter(|p| *p > 0)
+                    .context("No app process returned")?,
+                app["windows"][0]["window_id"].as_u64(),
+            )
+        };
+        let start = Instant::now();
+        while hwnd.is_none() && start.elapsed() < Duration::from_secs(5) {
+            let windows = rpc.call("list_windows", json!({"pid":pid,"on_screen_only":false}))?;
+            hwnd = windows["structuredContent"]["windows"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| r["pid"] == pid))
+                .and_then(|r| r["window_id"].as_u64());
+            if hwnd.is_none() {
+                std::thread::sleep(Duration::from_millis(80))
+            }
+        }
+        let hwnd = hwnd.context("App has no visible window")?;
+        let target = VoiceWindow {
+            pid: pid as u32,
+            hwnd: hwnd as usize,
+        };
+        if VoiceWindow::current().ok() != Some(target) {
+            rpc.call("bring_to_front", json!({"pid":pid,"window_id":hwnd}))?;
+        }
+        for _ in 0..30 {
+            if VoiceWindow::current().ok() == Some(target) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("Windows did not focus the requested app")
+    }
+}
+
+#[cfg(windows)]
+impl VoiceWindow {
+    pub fn arrange(&self, cmd: &str, execute: bool) -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let mode = match cmd {
+            "minimize" => SW_MINIMIZE,
+            "maximize" => SW_MAXIMIZE,
+            "restore" => SW_RESTORE,
+            _ => anyhow::bail!("Unsupported window operation"),
+        };
+        if execute {
+            ensure!(Self::current()? == *self, "Active window changed");
+            unsafe {
+                ShowWindowAsync(self.hwnd as _, mode);
+            }
+        }
+        Ok(())
+    }
 }

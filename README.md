@@ -27,12 +27,21 @@ Run one of these commands from the repository root. The launcher checks for a lo
 .\scripts\voice.ps1 -HandsFree -Execute -WakeWord "Nova"
 ```
 
-Start in preview mode. Hold Right Ctrl, speak in English and release the key. Press Esc to exit. With **-HandsFree**, the microphone stays active between commands. Say "OpenDive" and wait for the Listening banner. Start your command within eight seconds. You can also say "OpenDive, scroll down" in one phrase. Say "cancel" to dismiss the banner. The app discards commands that exceed 15 seconds.
+Without -Execute, OpenDive previews actions. Hold Right Ctrl to speak and release it to finish. Press Esc to exit.
+
+With **-HandsFree**, say "OpenDive, open Google Chrome" or say "OpenDive" and wait for the waveform. Take as long as you need to start speaking. The next command ends after 850 ms of silence. Use -SilenceMs 1200 for longer pauses (range 300 to 5000). Say "cancel" to dismiss the waveform. Each command needs a new wake phrase. The microphone stays active and checks speech locally while the indicator is hidden.
 
 The default also recognizes "Skydive". A custom wake phrase replaces both names. Set OPENDIVE_WAKE_WORD to reuse your choice across launches.
 
 | Say | With -Execute |
 | --- | --- |
+| "Open Google Chrome" or "Switch to Spotify" | Launch an installed app or focus a running app |
+| "Maximize this window", "Minimize window" or "Restore window" | Change the active window |
+| "Open settings", "Open File Explorer" or "Show desktop" | Send the Windows shortcut |
+| "Snap left" or "Snap right" | Dock the active window |
+| "Volume up", "Volume down", "Toggle mute", "Toggle playback" or "Next track" | Use system media controls |
+| "New tab", "Next tab", "Refresh" or "Zoom in" | Send the shortcut to the active app |
+| "Select all", "Copy", "Paste" or "Type Hello World" | Edit the focused field |
 | "Scroll down" or "Scroll up" | Send four wheel ticks to the active window |
 | "Go back" or "Go forward" | Send Alt+Left or Alt+Right |
 | "Click Settings" | Find one enabled control with that exact name and invoke it |
@@ -43,7 +52,9 @@ Voice commands use the window that had focus when speech started. A focus change
 
 **Test on harmless windows first.** Speech recognition can mishear a command. The wake phrase does not identify the speaker. Named controls can have side effects. Use preview mode for sensitive apps.
 
-Navigation, undo and named clicks need no vision model. Other phrases can start a screen question. Install Ollama and run `ollama pull qwen2.5vl:7b` once for screen questions. With the default profile, voice mode starts Ollama if necessary and runs its own local Rust proxy. It does not require port 8787. Use -Model to select a local Parakeet INT8 directory with the encoder, joint decoder, vocabulary and config.
+Local controls work without a vision model. OpenDive uses a fixed command list. It does not run spoken shell commands. Screen questions and requests such as "Summarize this screen" use the vision model. Install Ollama and run `ollama pull qwen2.5vl:7b` once for screen questions. With the default profile, voice mode starts Ollama if necessary and runs its own local Rust proxy. It does not require port 8787. Use -Model to select a local Parakeet INT8 directory with the encoder, joint decoder, vocabulary and config.
+
+Run .\scripts\test-voice-chrome.ps1 to test hands-free app control with synthesized speech. It opens or focuses Chrome after a standalone wake phrase and a nine-second pause.
 
 ### Measure a voice command
 
